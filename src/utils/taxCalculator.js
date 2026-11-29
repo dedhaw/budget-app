@@ -187,3 +187,182 @@ export function calculateCompensationBreakdown({
     },
   };
 }
+
+/**
+ * Computes full calendar-year and per-period compensation & tax breakdowns for
+ * a year plan whose periods each carry their own compensation
+ * ({ salary, bonus, stockOptions, stockLiquidatable, bonusStockProrated }).
+ */
+export function calculateYearPlanBreakdown(plan = {}) {
+  const filingStatus =
+    plan?.filingStatus === 'married' ||
+    plan?.compensation?.filingStatus === 'married'
+      ? 'married'
+      : 'single';
+
+  const rawPeriods =
+    Array.isArray(plan?.periods) && plan.periods.length > 0
+      ? plan.periods
+      : [
+          {
+            id: 'default',
+            startMonth: 1,
+            endMonth: 12,
+            compensation: plan?.compensation || {},
+          },
+        ];
+
+  let trackedMonths = 0;
+  let yearlyGrossSalary = 0;
+  let yearlyGrossBonus = 0;
+  let yearlyGrossLiquidStock = 0;
+  let yearlyGrossUnliquidatedStock = 0;
+
+  const periodGrossList = rawPeriods.map((p) => {
+    const start = Math.min(12, Math.max(1, Math.round(Number(p.startMonth) || 1)));
+    const end = Math.min(12, Math.max(start, Math.round(Number(p.endMonth) || 12)));
+    const months = Math.max(0, end - start + 1);
+    const comp = p.compensation || plan?.compensation || {};
+
+    const annualSalaryRate = Math.max(0, Number(comp.salary) || 0);
+    const bonusInput = Math.max(0, Number(comp.bonus) || 0);
+    const stockInput = Math.max(0, Number(comp.stockOptions) || 0);
+    const stockLiquidatable = comp.stockLiquidatable !== false;
+    const bonusStockProrated = comp.bonusStockProrated !== false;
+    const bsFactor = bonusStockProrated ? months / 12 : 1;
+
+    const grossSalary = (annualSalaryRate * months) / 12;
+    const grossBonus = bonusInput * bsFactor;
+    const grossStock = stockInput * bsFactor;
+    const liquidStockGross = stockLiquidatable ? grossStock : 0;
+    const unliquidatedStockGross = stockLiquidatable ? 0 : grossStock;
+
+    trackedMonths += months;
+    yearlyGrossSalary += grossSalary;
+    yearlyGrossBonus += grossBonus;
+    yearlyGrossLiquidStock += liquidStockGross;
+    yearlyGrossUnliquidatedStock += unliquidatedStockGross;
+
+    return {
+      periodId: p.id,
+      months,
+      annualSalaryRate,
+      bonusInput,
+      stockInput,
+      stockLiquidatable,
+      bonusStockProrated,
+      grossSalary,
+      grossBonus,
+      grossStock,
+      liquidStockGross,
+      unliquidatedStockGross,
+    };
+  });
+
+  trackedMonths = Math.min(12, trackedMonths);
+  const yearlyGrossStock = yearlyGrossLiquidStock + yearlyGrossUnliquidatedStock;
+  const totalGrossYearly =
+    yearlyGrossSalary + yearlyGrossBonus + yearlyGrossLiquidStock;
+  const totalGrossWithAllStock =
+    yearlyGrossSalary + yearlyGrossBonus + yearlyGrossStock;
+
+  const salaryOnlyTaxes = computeTaxesForGross(yearlyGrossSalary, filingStatus);
+  const salaryPlusBonusTaxes = computeTaxesForGross(
+    yearlyGrossSalary + yearlyGrossBonus,
+    filingStatus
+  );
+  const yearlyTotalTaxes = computeTaxesForGross(totalGrossYearly, filingStatus);
+  const allStockTaxes = computeTaxesForGross(
+    totalGrossWithAllStock,
+    filingStatus
+  );
+
+  const yearlyNetSalary = salaryOnlyTaxes.netPay;
+  const yearlyNetBonus = Math.max(
+    0,
+    salaryPlusBonusTaxes.netPay - salaryOnlyTaxes.netPay
+  );
+  const yearlyNetStock = Math.max(
+    0,
+    yearlyTotalTaxes.netPay - salaryPlusBonusTaxes.netPay
+  );
+  const potentialNetStock = Math.max(
+    0,
+    allStockTaxes.netPay - salaryPlusBonusTaxes.netPay
+  );
+  const yearlyNetTotal = yearlyTotalTaxes.netPay;
+
+  const salaryNetRatio =
+    yearlyGrossSalary > 0 ? yearlyNetSalary / yearlyGrossSalary : 0;
+  const bonusNetRatio =
+    yearlyGrossBonus > 0 ? yearlyNetBonus / yearlyGrossBonus : 0;
+  const liquidStockNetRatio =
+    yearlyGrossLiquidStock > 0 ? yearlyNetStock / yearlyGrossLiquidStock : 0;
+
+  const byPeriodId = {};
+  const periods = periodGrossList.map((pg) => {
+    const netSalary = pg.grossSalary * salaryNetRatio;
+    const monthlyGrossSalary = pg.months > 0 ? pg.grossSalary / pg.months : 0;
+    const monthlyNetSalary = pg.months > 0 ? netSalary / pg.months : 0;
+    const monthlySalaryTax = Math.max(0, monthlyGrossSalary - monthlyNetSalary);
+    const netBonus = pg.grossBonus * bonusNetRatio;
+    const netStock = pg.liquidStockGross * liquidStockNetRatio;
+    const grossTotal = pg.grossSalary + pg.grossBonus + pg.liquidStockGross;
+    const netTotalTakeHome = netSalary + netBonus + netStock;
+
+    const entry = {
+      ...pg,
+      grossTotal,
+      monthlyGrossSalary,
+      monthlySalaryTax,
+      monthlyNetSalary,
+      netSalary,
+      netBonus,
+      netStock,
+      netTotalTakeHome,
+    };
+    if (pg.periodId) byPeriodId[pg.periodId] = entry;
+    return entry;
+  });
+
+  const perMonthAvg = (val) => (trackedMonths > 0 ? val / trackedMonths : 0);
+  const allPeriodsLiquidatable =
+    yearlyGrossUnliquidatedStock === 0 &&
+    periodGrossList.every((pg) => pg.stockLiquidatable);
+
+  return {
+    filingStatus,
+    trackedMonths,
+    periods,
+    byPeriodId,
+    monthly: {
+      grossSalary: perMonthAvg(yearlyGrossSalary),
+      totalTax: perMonthAvg(salaryOnlyTaxes.totalTax),
+      netSalaryTakeHome: perMonthAvg(yearlyNetSalary),
+      federalIncomeTax: perMonthAvg(salaryOnlyTaxes.federalIncomeTax),
+      ficaTax: perMonthAvg(salaryOnlyTaxes.totalFicaTax),
+      waTax: perMonthAvg(salaryOnlyTaxes.totalWaTax),
+      effectiveTaxRate: salaryOnlyTaxes.effectiveTaxRate,
+    },
+    yearly: {
+      trackedMonths,
+      grossTotal: totalGrossYearly,
+      grossTotalWithUnliquidatedStock: totalGrossWithAllStock,
+      grossSalary: yearlyGrossSalary,
+      grossBonus: yearlyGrossBonus,
+      grossStock: yearlyGrossStock,
+      grossLiquidStock: yearlyGrossLiquidStock,
+      stockLiquidatable: allPeriodsLiquidatable,
+      hasLiquidatableStock: yearlyGrossLiquidStock > 0,
+      hasUnliquidatedStock: yearlyGrossUnliquidatedStock > 0,
+      unliquidatedStockCurrentPrice: yearlyGrossUnliquidatedStock,
+      potentialNetStock,
+      netTotalTakeHome: yearlyNetTotal,
+      netSalary: yearlyNetSalary,
+      netBonus: yearlyNetBonus,
+      netStock: yearlyNetStock,
+      taxes: yearlyTotalTaxes,
+      salaryOnlyTaxes,
+    },
+  };
+}

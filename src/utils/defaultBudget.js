@@ -83,8 +83,21 @@ export const DEFAULT_COMPENSATION = {
   bonus: 15000,
   stockOptions: 25000,
   stockLiquidatable: true,
+  bonusStockProrated: true,
   filingStatus: 'single',
 };
+
+export function buildRecommendedCategoriesFromMonthlyNet(monthlyTakeHome = 0) {
+  const safeMonthly = Math.max(0, Number(monthlyTakeHome) || 0);
+  return RECOMMENDED_DEFAULT_CATEGORIES.map((cat) => ({
+    id: cat.id,
+    name: cat.name,
+    recommendedPercent: cat.recommendedPercent,
+    color: cat.color,
+    isDefault: true,
+    monthlyAmount: Math.round((safeMonthly * cat.recommendedPercent) / 100),
+  }));
+}
 
 export function buildRecommendedCategoriesForSalary(
   salary = DEFAULT_COMPENSATION.salary,
@@ -100,15 +113,19 @@ export function buildRecommendedCategoriesForSalary(
     },
     trackedMonths
   );
-  const monthlyTakeHome = breakdown.monthly.netSalaryTakeHome;
+  return buildRecommendedCategoriesFromMonthlyNet(
+    breakdown.monthly.netSalaryTakeHome
+  );
+}
 
-  return RECOMMENDED_DEFAULT_CATEGORIES.map((cat) => ({
+export function buildRecommendedBonusCategoriesFromNetBonus(netBonus = 0) {
+  const safeBonus = Math.max(0, Number(netBonus) || 0);
+  return RECOMMENDED_BONUS_CATEGORIES.map((cat) => ({
     id: cat.id,
     name: cat.name,
     recommendedPercent: cat.recommendedPercent,
     color: cat.color,
-    isDefault: true,
-    monthlyAmount: Math.round((monthlyTakeHome * cat.recommendedPercent) / 100),
+    yearlyAmount: Math.round((safeBonus * cat.recommendedPercent) / 100),
   }));
 }
 
@@ -117,15 +134,7 @@ export function buildRecommendedBonusCategories(
   trackedMonths = 12
 ) {
   const breakdown = calculateCompensationBreakdown(compensation, trackedMonths);
-  const netBonus = breakdown.yearly.netBonus;
-
-  return RECOMMENDED_BONUS_CATEGORIES.map((cat) => ({
-    id: cat.id,
-    name: cat.name,
-    recommendedPercent: cat.recommendedPercent,
-    color: cat.color,
-    yearlyAmount: Math.round((netBonus * cat.recommendedPercent) / 100),
-  }));
+  return buildRecommendedBonusCategoriesFromNetBonus(breakdown.yearly.netBonus);
 }
 
 export function createDefaultYearPlan(year = 2026) {
@@ -138,7 +147,8 @@ export function createDefaultYearPlan(year = 2026) {
           DEFAULT_COMPENSATION.salary,
           DEFAULT_COMPENSATION.filingStatus
         ),
-        `period-${year}-1`
+        `period-${year}-1`,
+        DEFAULT_COMPENSATION
       ),
     ],
     bonusCategories: buildRecommendedBonusCategories(DEFAULT_COMPENSATION),

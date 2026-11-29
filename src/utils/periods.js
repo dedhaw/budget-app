@@ -41,24 +41,60 @@ export function generatePeriodId() {
   return `period-${Date.now()}-${idCounter}`;
 }
 
+export function normalizePeriodCompensation(comp = {}, fallback = {}) {
+  const src = comp && typeof comp === 'object' ? comp : {};
+  const fb = fallback && typeof fallback === 'object' ? fallback : {};
+  return {
+    salary: Math.max(0, Number(src.salary ?? fb.salary ?? 0) || 0),
+    bonus: Math.max(0, Number(src.bonus ?? fb.bonus ?? 0) || 0),
+    stockOptions: Math.max(
+      0,
+      Number(src.stockOptions ?? fb.stockOptions ?? 0) || 0
+    ),
+    stockLiquidatable:
+      src.stockLiquidatable !== undefined
+        ? src.stockLiquidatable !== false
+        : fb.stockLiquidatable !== false,
+    bonusStockProrated:
+      src.bonusStockProrated !== undefined
+        ? src.bonusStockProrated !== false
+        : fb.bonusStockProrated !== false,
+  };
+}
+
 export function createPeriod({
   id = generatePeriodId(),
   name = DEFAULT_PERIOD_NAME,
   startMonth = 1,
   endMonth = 12,
+  compensation = null,
   categories = [],
 } = {}) {
-  return {
+  const out = {
     id,
     name,
     startMonth: clampMonth(startMonth),
     endMonth: clampMonth(endMonth),
     categories,
   };
+  if (compensation) {
+    out.compensation = normalizePeriodCompensation(compensation);
+  }
+  return out;
 }
 
-export function createFullYearPeriod(categories = [], id = generatePeriodId()) {
-  return createPeriod({ id, startMonth: 1, endMonth: 12, categories });
+export function createFullYearPeriod(
+  categories = [],
+  id = generatePeriodId(),
+  compensation = null
+) {
+  return createPeriod({
+    id,
+    startMonth: 1,
+    endMonth: 12,
+    compensation,
+    categories,
+  });
 }
 
 export function periodLength(period) {
@@ -85,14 +121,14 @@ export function sortPeriods(periods = []) {
  * (later periods are pushed to start after the previous one ends; periods
  * that become empty are dropped).
  */
-export function normalizePeriods(periods = []) {
+export function normalizePeriods(periods = [], fallbackCompensation = null) {
   const cleaned = (Array.isArray(periods) ? periods : [])
     .filter(Boolean)
     .map((p) => {
       let startMonth = clampMonth(p.startMonth);
       let endMonth = clampMonth(p.endMonth);
       if (startMonth > endMonth) [startMonth, endMonth] = [endMonth, startMonth];
-      return {
+      const normalized = {
         ...p,
         id: p.id || generatePeriodId(),
         name: p.name ?? DEFAULT_PERIOD_NAME,
@@ -100,6 +136,13 @@ export function normalizePeriods(periods = []) {
         endMonth,
         categories: Array.isArray(p.categories) ? p.categories : [],
       };
+      if (p.compensation || fallbackCompensation) {
+        normalized.compensation = normalizePeriodCompensation(
+          p.compensation,
+          fallbackCompensation || {}
+        );
+      }
+      return normalized;
     });
 
   const result = [];
@@ -184,6 +227,9 @@ export function splitPeriod(
     name: newName,
     startMonth: month,
     endMonth: target.endMonth,
+    ...(target.compensation
+      ? { compensation: normalizePeriodCompensation(target.compensation) }
+      : {}),
     categories: (target.categories || []).map((c) => {
       const { locked, ...rest } = c;
       return rest;
@@ -210,13 +256,29 @@ export function getYearlySalarySpent(plan) {
 }
 
 /**
- * Yearly salary allocated, capping each period's monthly spend at the
- * monthly take-home (so over-budget periods don't count beyond income).
+ * Yearly salary allocated, capping each period's monthly spend at that
+ * period's monthly take-home (so over-budget periods don't count beyond income).
+ * `monthlyCapOrByPeriod` may be a number (uniform cap) or an object keyed by
+ * `period.id` with `{ monthlyNetSalary }` (from `calculateYearPlanBreakdown`).
  */
-export function getYearlySalaryAllocated(plan, monthlyNetSalary) {
-  const cap = Math.max(0, Number(monthlyNetSalary) || 0);
+export function getYearlySalaryAllocated(plan, monthlyCapOrByPeriod) {
+  const resolveCap = (p) => {
+    if (typeof monthlyCapOrByPeriod === 'function') {
+      return Math.max(0, Number(monthlyCapOrByPeriod(p)) || 0);
+    }
+    if (monthlyCapOrByPeriod && typeof monthlyCapOrByPeriod === 'object') {
+      const entry = monthlyCapOrByPeriod[p.id];
+      const val =
+        typeof entry === 'object' && entry !== null
+          ? entry.monthlyNetSalary
+          : entry;
+      return Math.max(0, Number(val) || 0);
+    }
+    return Math.max(0, Number(monthlyCapOrByPeriod) || 0);
+  };
+
   return (plan?.periods || []).reduce(
-    (sum, p) => sum + Math.min(cap, periodMonthlySpent(p)) * periodLength(p),
+    (sum, p) => sum + Math.min(resolveCap(p), periodMonthlySpent(p)) * periodLength(p),
     0
   );
 }
@@ -277,19 +339,27 @@ export function aggregatePlanCategories(plan) {
 export function migratePlanToPeriods(plan) {
   if (!plan) return plan;
   const { categories, ...rest } = plan;
+  const fallbackComp = plan.compensation || {};
   let periods;
   if (Array.isArray(plan.periods) && plan.periods.length > 0) {
-    periods = normalizePeriods(plan.periods);
+    periods = normalizePeriods(plan.periods, fallbackComp);
   } else {
     periods = [
       createFullYearPeriod(
         Array.isArray(categories) ? categories : [],
-        `period-${plan.id || plan.year || 'default'}-1`
+        `period-${plan.id || plan.year || 'default'}-1`,
+        fallbackComp
       ),
     ];
   }
   if (periods.length === 0) {
-    periods = [createFullYearPeriod([], `period-${plan.id || 'default'}-1`)];
+    periods = [
+      createFullYearPeriod(
+        [],
+        `period-${plan.id || 'default'}-1`,
+        fallbackComp
+      ),
+    ];
   }
   return { ...rest, periods };
 }

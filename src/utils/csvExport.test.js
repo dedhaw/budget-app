@@ -9,7 +9,7 @@ describe('csvExport with custom budget periods', () => {
     const csv = generateYearPlanCsv(plan);
     expect(csv).toContain('"BUDGET YEAR","2026"');
     expect(csv).toContain('"TRACKED MONTHS","12 (Jan–Dec)"');
-    expect(csv).toContain('SALARY BUDGET PERIOD: Full Year (Jan–Dec, 12 months)');
+    expect(csv).toContain('SALARY BUDGET PERIOD: Full Year (Jan–Dec, 12 months');
   });
 
   it('prorates partial-year (Dec only) and aggregates multi-period year in CSV', () => {
@@ -54,6 +54,13 @@ describe('csvExport with custom budget periods', () => {
           name: 'Living at Home',
           startMonth: 1,
           endMonth: 4,
+          compensation: {
+            salary: 90000,
+            bonus: 0,
+            stockOptions: 0,
+            stockLiquidatable: true,
+            bonusStockProrated: true,
+          },
           categories: [
             { id: 'housing', name: 'Housing', monthlyAmount: 400 },
             { id: 'savings', name: 'Savings', monthlyAmount: 3500 },
@@ -64,6 +71,13 @@ describe('csvExport with custom budget periods', () => {
           name: 'Moved Out',
           startMonth: 5,
           endMonth: 12,
+          compensation: {
+            salary: 150000,
+            bonus: 15000,
+            stockOptions: 30000,
+            stockLiquidatable: true,
+            bonusStockProrated: true,
+          },
           categories: [
             { id: 'housing', name: 'Housing', monthlyAmount: 2200 },
             { id: 'savings', name: 'Savings', monthlyAmount: 1700 },
@@ -82,11 +96,13 @@ describe('csvExport with custom budget periods', () => {
 
     const csv2027 = generateYearPlanCsv(split2027);
     expect(csv2027).toContain(
-      'SALARY BUDGET PERIOD: Living at Home (Jan–Apr, 4 months)'
+      'SALARY BUDGET PERIOD: Living at Home (Jan–Apr, 4 months'
     );
     expect(csv2027).toContain(
-      'SALARY BUDGET PERIOD: Moved Out (May–Dec, 8 months)'
+      'SALARY BUDGET PERIOD: Moved Out (May–Dec, 8 months'
     );
+    // 4/12 * 90k + 8/12 * 150k = 30k + 100k = 130k gross salary
+    expect(csv2027).toContain(',130000');
     // Aggregated Housing = 4 * 400 + 8 * 2200 = 1600 + 17600 = 19200
     expect(csv2027).toContain('"Housing",19200,');
 
