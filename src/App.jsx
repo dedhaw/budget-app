@@ -1094,7 +1094,7 @@ export default function App() {
   };
 
   // Renames a category everywhere (all periods of all years)
-  const handleCategoryNameChange = (id, newName) => {
+  const handleCategoryNameChange = (id, newName, matchKey = null) => {
     setLastEditedPlanId(currentPlan.id);
     const now = Date.now();
     setPlans((prev) => {
@@ -1105,9 +1105,12 @@ export default function App() {
           ...plan,
           periods: (plan.periods || []).map((period) => ({
             ...period,
-            categories: (period.categories || []).map((c) =>
-              c.id === id ? { ...c, name: newName } : c
-            ),
+            categories: (period.categories || []).map((c) => {
+              const key = (c.name || '').trim().toLowerCase() || c.id;
+              return c.id === id || (matchKey && key === matchKey)
+                ? { ...c, name: newName }
+                : c;
+            }),
           })),
           updatedAt: planId === currentPlan.id ? now : plan.updatedAt,
         };
@@ -1193,6 +1196,19 @@ export default function App() {
     updateCurrentPeriod((categories) => categories.filter((c) => c.id !== id));
   };
 
+  const handleDeleteCategoryAcrossPlan = (matchKey, id) => {
+    updateCurrentPlan((plan) => ({
+      ...plan,
+      periods: (plan.periods || []).map((period) => ({
+        ...period,
+        categories: (period.categories || []).filter((c) => {
+          const key = (c.name || '').trim().toLowerCase() || c.id;
+          return c.id !== id && key !== matchKey;
+        }),
+      })),
+    }));
+  };
+
   const handleToggleCategoryLock = (id) => {
     updateCurrentPeriod((categories) =>
       categories.map((c) => (c.id === id ? { ...c, locked: !c.locked } : c))
@@ -1210,23 +1226,21 @@ export default function App() {
 
   const handleResetSalaryCategories = () => {
     const targetPeriodId = currentPeriod.id;
+    const resetWholeYear = !isMonthly && hasMultiplePeriods;
     updateCurrentPlan((plan) => {
       const breakdown = calculateYearPlanBreakdown(plan);
-      const periodNetMo =
-        breakdown.byPeriodId[targetPeriodId]?.monthlyNetSalary ??
-        breakdown.monthly.netSalaryTakeHome;
       return {
         ...plan,
-        periods: (plan.periods || []).map((p) =>
-          p.id === targetPeriodId
-            ? {
-                ...p,
-                categories: buildRecommendedCategoriesFromMonthlyNet(
-                  periodNetMo
-                ),
-              }
-            : p
-        ),
+        periods: (plan.periods || []).map((p) => {
+          if (!resetWholeYear && p.id !== targetPeriodId) return p;
+          const periodNetMo =
+            breakdown.byPeriodId[p.id]?.monthlyNetSalary ??
+            breakdown.monthly.netSalaryTakeHome;
+          return {
+            ...p,
+            categories: buildRecommendedCategoriesFromMonthlyNet(periodNetMo),
+          };
+        }),
       };
     });
   };
@@ -1477,12 +1491,27 @@ export default function App() {
     });
   };
 
-  // Sync active period's salary categories to every period of all other years
-  // (scaled to each target period's own monthly net salary)
+  // Sync salary categories across all other years:
+  // - In Monthly View (or single-period): uses active period's % mix
+  // - In multi-period Yearly View: uses the full-year combined % mix across all periods
   const handleSyncSalaryCategoriesToAllYears = () => {
     const sourcePlan = currentPlan;
-    const sourceCategories = currentPeriod.categories || [];
-    const sourceMonthlyNet = monthlyNetSalary;
+    const useYearAggregate = !isMonthly && hasMultiplePeriods;
+    const templateItems = useYearAggregate
+      ? aggregatedSalaryCategories.map((item) => ({
+          id: item.id,
+          name: item.name,
+          color: item.color,
+          recommendedPercent: null,
+          pct: yearlyNetSalary > 0 ? item.yearlyAmount / yearlyNetSalary : 0,
+        }))
+      : (currentPeriod.categories || []).map((c) => ({
+          ...c,
+          pct:
+            monthlyNetSalary > 0
+              ? (Number(c.monthlyAmount) || 0) / monthlyNetSalary
+              : 0,
+        }));
     const now = Date.now();
 
     setPlans((prev) => {
@@ -1503,16 +1532,10 @@ export default function App() {
               targetBreakdown.monthly.netSalaryTakeHome;
             return {
               ...period,
-              categories: sourceCategories.map((c) => {
-                const pct =
-                  sourceMonthlyNet > 0
-                    ? (Number(c.monthlyAmount) || 0) / sourceMonthlyNet
-                    : 0;
-                return {
-                  ...c,
-                  monthlyAmount: Math.round(targetPeriodNet * pct),
-                };
-              }),
+              categories: templateItems.map(({ pct, ...rest }) => ({
+                ...rest,
+                monthlyAmount: Math.round(targetPeriodNet * pct),
+              })),
             };
           }),
           updatedAt: now,
@@ -3474,7 +3497,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Salary Spending Card (Driven Automatically by Top Period Selection) */}
+        {/* Salary Spending Card (Monthly = Active Period; Yearly = Total Year Across All Periods) */}
         {!isMultiYear && (
         <div className="bg-white rounded-2xl p-6 shadow-xs border border-slate-200/80 space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -3482,7 +3505,7 @@ export default function App() {
               <h2 className="text-base font-bold text-slate-900">
                 {isMonthly ? 'Monthly Salary Budget' : 'Yearly Salary Budget'}
               </h2>
-              {!isMonthly && hasMultiplePeriods ? (
+              {!isMonthly ? (
                 <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-200">
                   All Periods Combined · {getTrackedRangeLabel(currentPlan)} (
                   {trackedMonths} {trackedMonths === 1 ? 'mo' : 'mos'})
@@ -3510,11 +3533,11 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-2">
-              {sortedPlans.length > 1 && (isMonthly || !hasMultiplePeriods) && (
+              {sortedPlans.length > 1 && (
                 <button
                   type="button"
                   onClick={handleSyncSalaryCategoriesToAllYears}
-                  title="Copy this period's categories to every period of all other budget years (scaled to each year's net salary)"
+                  title="Copy this salary budget mix to every period of all other budget years (scaled to each period's net salary)"
                   className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 transition cursor-pointer"
                 >
                   {syncFeedback === 'salary' ? (
@@ -3530,16 +3553,19 @@ export default function App() {
                   )}
                 </button>
               )}
-              {(isMonthly || !hasMultiplePeriods) && (
-                <button
-                  type="button"
-                  onClick={handleResetSalaryCategories}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition cursor-pointer"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  Reset
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={handleResetSalaryCategories}
+                title={
+                  !isMonthly && hasMultiplePeriods
+                    ? 'Reset all periods in this year to recommended percentages'
+                    : 'Reset categories to recommended percentages'
+                }
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Reset
+              </button>
             </div>
           </div>
 
@@ -3607,18 +3633,8 @@ export default function App() {
 
           {!isMonthly && hasMultiplePeriods ? (
             <div className="space-y-3">
-              <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200 text-xs text-blue-900 flex flex-wrap items-center justify-between gap-2">
-                <span>
-                  Combined yearly totals across{' '}
-                  <span className="font-bold">
-                    {currentPeriods.length} custom periods
-                  </span>{' '}
-                  ({trackedMonths} months tracked). Click a period pill to edit its
-                  monthly budget.
-                </span>
-              </div>
-
               {aggregatedSalaryCategories.map((item) => {
+                const viewAmount = Math.round(item.yearlyAmount);
                 const pct =
                   activeSalaryTakeHome > 0
                     ? Math.round(
@@ -3628,181 +3644,228 @@ export default function App() {
                 return (
                   <div
                     key={item.key}
-                    className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-col gap-2.5"
                   >
-                    <div className="space-y-1.5">
-                      <div className="flex items-center gap-2.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div className="flex items-center gap-3 min-w-[180px]">
                         <span
                           className="w-3.5 h-3.5 rounded-full shrink-0"
                           style={{ backgroundColor: item.color }}
                         />
-                        <span className="font-semibold text-slate-900">
-                          {item.name}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 pl-6">
-                        {item.byPeriod.map((bp) => (
-                          <button
-                            key={bp.periodId}
-                            type="button"
-                            onClick={() => {
-                              setActivePeriodId(bp.periodId);
-                              setSplitAtMonth(null);
-                              setActiveTab('monthly');
-                            }}
-                            title={`Edit ${bp.periodName} (${bp.range}) in Monthly View`}
-                            className="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-[11px] font-medium text-slate-700 hover:border-blue-400 hover:text-blue-700 transition cursor-pointer"
-                          >
-                            {bp.periodName} ({bp.range}): $
-                            {formatMoney(bp.monthlyAmount)}/mo × {bp.months} = $
-                            {formatMoney(bp.monthlyAmount * bp.months)}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="sm:text-right shrink-0">
-                      <div className="text-base font-bold text-slate-900">
-                        ${formatMoney(item.yearlyAmount)}/yr
-                      </div>
-                      <div className="text-xs font-medium text-slate-500">
-                        {pct.toFixed(1)}% of tracked salary
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            <>
-              <div className="space-y-3">
-                {activeCategories.map((cat) => {
-                  const monthlyAmt = Number(cat.monthlyAmount) || 0;
-                  const viewAmount = Math.round(monthlyAmt * viewMultiplier);
-                  const pct =
-                    activeSalaryTakeHome > 0
-                      ? Math.round(
-                          ((viewAmount / activeSalaryTakeHome) * 100) * 10
-                        ) / 10
-                      : 0;
-
-                  return (
-                    <div
-                      key={`${currentPlan.id}-${currentPeriod.id}-${cat.id}`}
-                      className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                    >
-                      <div className="flex items-center gap-3 min-w-[180px]">
-                        <span
-                          className="w-3.5 h-3.5 rounded-full shrink-0"
-                          style={{ backgroundColor: cat.color }}
-                        />
                         <input
                           type="text"
-                          value={cat.name}
+                          value={item.name}
                           onChange={(e) =>
-                            handleCategoryNameChange(cat.id, e.target.value)
+                            handleCategoryNameChange(
+                              item.id,
+                              e.target.value,
+                              item.key
+                            )
                           }
                           className="font-semibold text-slate-900 bg-transparent border-b border-transparent hover:border-slate-300 focus:border-blue-600 focus:outline-none py-0.5 w-full"
                         />
                       </div>
 
                       <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 flex-1 justify-end">
-                        <input
-                          type="range"
-                          min="0"
-                          max="100"
-                          step="1"
-                          disabled={Boolean(cat.locked)}
-                          value={Math.min(100, pct)}
-                          onChange={(e) =>
-                            handleCategoryPercentChange(cat.id, e.target.value)
-                          }
-                          className={`w-full sm:w-32 ${
-                            cat.locked ? 'opacity-40 cursor-not-allowed' : ''
-                          }`}
-                        />
-
-                        <EditableNumberInput
-                          prefix="$"
-                          step={isMonthly ? '25' : '250'}
-                          disabled={Boolean(cat.locked)}
-                          value={viewAmount}
-                          onChange={(val) =>
-                            handleCategoryAmountChange(cat.id, val)
-                          }
-                          className="w-32"
-                        />
-
-                        <EditableNumberInput
-                          suffix="%"
-                          step="1"
-                          disabled={Boolean(cat.locked)}
-                          value={pct}
-                          onChange={(val) =>
-                            handleCategoryPercentChange(cat.id, val)
-                          }
-                          className="w-24"
-                        />
-
-                        <button
-                          type="button"
-                          onClick={() => handleToggleCategoryLock(cat.id)}
-                          title={
-                            cat.locked ? 'Unlock category' : 'Lock category'
-                          }
-                          className={`p-2 rounded-lg transition cursor-pointer ${
-                            cat.locked
-                              ? 'bg-amber-100 text-amber-700 hover:bg-amber-200'
-                              : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/70'
-                          }`}
+                        <div
+                          title={`${pct.toFixed(
+                            1
+                          )}% of total yearly salary across all periods`}
+                          className="w-full sm:w-32 h-2 rounded-full bg-slate-200 overflow-hidden"
                         >
-                          {cat.locked ? (
-                            <Lock className="w-4 h-4" />
-                          ) : (
-                            <Unlock className="w-4 h-4" />
-                          )}
-                        </button>
+                          <div
+                            className="h-full rounded-full transition-all"
+                            style={{
+                              width: `${Math.min(100, Math.max(0, pct))}%`,
+                              backgroundColor: item.color || '#2563eb',
+                            }}
+                          />
+                        </div>
+
+                        <div
+                          title="Summed yearly total across all periods in this year (click a period pill below to edit monthly amounts)"
+                          className="relative flex items-center w-32"
+                        >
+                          <span className="absolute left-3 text-slate-400 font-medium select-none">
+                            $
+                          </span>
+                          <div className="w-full bg-white border border-slate-200 rounded-xl py-2 pl-7 pr-3 font-semibold text-slate-900">
+                            {formatMoney(viewAmount)}
+                          </div>
+                        </div>
+
+                        <div
+                          title="Share of total yearly net salary across all periods"
+                          className="relative flex items-center w-24"
+                        >
+                          <div className="w-full bg-white border border-slate-200 rounded-xl py-2 pl-3 pr-8 font-semibold text-slate-900">
+                            {pct}
+                          </div>
+                          <span className="absolute right-3 text-slate-400 text-sm font-medium select-none">
+                            %
+                          </span>
+                        </div>
 
                         <button
                           type="button"
-                          onClick={() => handleDeleteCategory(cat.id)}
+                          onClick={() =>
+                            handleDeleteCategoryAcrossPlan(item.key, item.id)
+                          }
+                          title="Delete category across all periods in this year"
                           className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition cursor-pointer"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
                       </div>
                     </div>
-                  );
-                })}
-              </div>
 
-              <form
-                onSubmit={handleAddCategory}
-                className="pt-2 flex flex-wrap items-center gap-3"
-              >
-                <input
-                  type="text"
-                  placeholder="New category..."
-                  value={newCategoryName}
-                  onChange={(e) => setNewCategoryName(e.target.value)}
-                  className="flex-1 min-w-[180px] bg-white border border-slate-300 rounded-xl px-3.5 py-2 text-sm focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
-                />
-                <EditableNumberInput
-                  suffix="%"
-                  value={newCategoryPercent}
-                  onChange={(val) => setNewCategoryPercent(String(val))}
-                  className="w-24"
-                />
-                <button
-                  type="submit"
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold bg-blue-600 text-white hover:bg-blue-700 transition cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" />
-                  Add
-                </button>
-              </form>
-            </>
+                    <div className="flex flex-wrap items-center gap-1.5 pl-6">
+                      {item.byPeriod.map((bp) => (
+                        <button
+                          key={bp.periodId}
+                          type="button"
+                          onClick={() => handleFocusPeriod(bp.periodId)}
+                          title={`Click to focus and edit ${bp.periodName} (${bp.range})`}
+                          className="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-[11px] font-medium text-slate-600 hover:border-blue-400 hover:text-blue-700 transition cursor-pointer"
+                        >
+                          {bp.periodName} ({bp.range}): $
+                          {formatMoney(bp.monthlyAmount)}/mo × {bp.months} = $
+                          {formatMoney(bp.monthlyAmount * bp.months)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {activeCategories.map((cat) => {
+                const monthlyAmt = Number(cat.monthlyAmount) || 0;
+                const viewAmount = Math.round(monthlyAmt * viewMultiplier);
+                const pct =
+                  activeSalaryTakeHome > 0
+                    ? Math.round(
+                        ((viewAmount / activeSalaryTakeHome) * 100) * 10
+                      ) / 10
+                    : 0;
+
+                return (
+                  <div
+                    key={`${currentPlan.id}-${currentPeriod.id}-${cat.id}`}
+                    className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                  >
+                    <div className="flex items-center gap-3 min-w-[180px]">
+                      <span
+                        className="w-3.5 h-3.5 rounded-full shrink-0"
+                        style={{ backgroundColor: cat.color }}
+                      />
+                      <input
+                        type="text"
+                        value={cat.name}
+                        onChange={(e) =>
+                          handleCategoryNameChange(cat.id, e.target.value)
+                        }
+                        className="font-semibold text-slate-900 bg-transparent border-b border-transparent hover:border-slate-300 focus:border-blue-600 focus:outline-none py-0.5 w-full"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 flex-1 justify-end">
+                      <input
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="1"
+                        disabled={Boolean(cat.locked)}
+                        value={Math.min(100, pct)}
+                        onChange={(e) =>
+                          handleCategoryPercentChange(cat.id, e.target.value)
+                        }
+                        className={`w-full sm:w-32 ${
+                          cat.locked ? 'opacity-40 cursor-not-allowed' : ''
+                        }`}
+                      />
+
+                      <EditableNumberInput
+                        prefix="$"
+                        step={isMonthly ? '25' : '250'}
+                        disabled={Boolean(cat.locked)}
+                        value={viewAmount}
+                        onChange={(val) =>
+                          handleCategoryAmountChange(cat.id, val)
+                        }
+                        className="w-32"
+                      />
+
+                      <EditableNumberInput
+                        suffix="%"
+                        step="1"
+                        disabled={Boolean(cat.locked)}
+                        value={pct}
+                        onChange={(val) =>
+                          handleCategoryPercentChange(cat.id, val)
+                        }
+                        className="w-24"
+                      />
+
+                      <button
+                        type="button"
+                        onClick={() => handleToggleCategoryLock(cat.id)}
+                        title={
+                          cat.locked ? 'Unlock category' : 'Lock category'
+                        }
+                        className={`p-2 rounded-lg transition cursor-pointer ${
+                          cat.locked
+                            ? 'bg-amber-100 text-amber-700 hover:bg-amber-200'
+                            : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/70'
+                        }`}
+                      >
+                        {cat.locked ? (
+                          <Lock className="w-4 h-4" />
+                        ) : (
+                          <Unlock className="w-4 h-4" />
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteCategory(cat.id)}
+                        className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           )}
+
+          <form
+            onSubmit={handleAddCategory}
+            className="pt-2 flex flex-wrap items-center gap-3"
+          >
+            <input
+              type="text"
+              placeholder="New category..."
+              value={newCategoryName}
+              onChange={(e) => setNewCategoryName(e.target.value)}
+              className="flex-1 min-w-[180px] bg-white border border-slate-300 rounded-xl px-3.5 py-2 text-sm focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
+            />
+            <EditableNumberInput
+              suffix="%"
+              value={newCategoryPercent}
+              onChange={(val) => setNewCategoryPercent(String(val))}
+              className="w-24"
+            />
+            <button
+              type="submit"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold bg-blue-600 text-white hover:bg-blue-700 transition cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              Add
+            </button>
+          </form>
         </div>
         )}
 
