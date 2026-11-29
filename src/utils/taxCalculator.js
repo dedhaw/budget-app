@@ -100,8 +100,15 @@ export function calculateCompensationBreakdown({
   stockOptions = 0,
   stockLiquidatable = true,
   filingStatus = 'single',
-} = {}) {
-  const cleanSalary = Math.max(0, Number(salary) || 0);
+} = {}, trackedMonths = 12) {
+  // Number of months of the calendar year being tracked (salary is prorated)
+  const parsedMonths = Number(trackedMonths);
+  const months = Math.min(
+    12,
+    Math.max(0, Number.isFinite(parsedMonths) ? parsedMonths : 12)
+  );
+  const annualSalaryRate = Math.max(0, Number(salary) || 0);
+  const cleanSalary = (annualSalaryRate * months) / 12;
   const cleanBonus = Math.max(0, Number(bonus) || 0);
   const cleanStock = Math.max(0, Number(stockOptions) || 0);
   const isStockLiquidatable = stockLiquidatable !== false;
@@ -111,9 +118,10 @@ export function calculateCompensationBreakdown({
 
   // 1. Base Salary Only (used for Monthly View take-home pay)
   const salaryOnlyTaxes = computeTaxesForGross(cleanSalary, filingStatus);
-  const monthlySalaryGross = cleanSalary / 12;
-  const monthlySalaryTax = salaryOnlyTaxes.totalTax / 12;
-  const monthlySalaryNet = salaryOnlyTaxes.netPay / 12;
+  const perMonth = (value) => (months > 0 ? value / months : 0);
+  const monthlySalaryGross = perMonth(cleanSalary);
+  const monthlySalaryTax = perMonth(salaryOnlyTaxes.totalTax);
+  const monthlySalaryNet = perMonth(salaryOnlyTaxes.netPay);
 
   // 2. Salary + Bonus (to isolate bonus vs stock net impact)
   const salaryPlusBonusTaxes = computeTaxesForGross(
@@ -147,17 +155,21 @@ export function calculateCompensationBreakdown({
       stockOptions: cleanStock,
       stockLiquidatable: isStockLiquidatable,
       filingStatus,
+      annualSalaryRate,
+      trackedMonths: months,
     },
     monthly: {
       grossSalary: monthlySalaryGross,
       totalTax: monthlySalaryTax,
       netSalaryTakeHome: monthlySalaryNet,
-      federalIncomeTax: salaryOnlyTaxes.federalIncomeTax / 12,
-      ficaTax: salaryOnlyTaxes.totalFicaTax / 12,
-      waTax: salaryOnlyTaxes.totalWaTax / 12,
+      federalIncomeTax: perMonth(salaryOnlyTaxes.federalIncomeTax),
+      ficaTax: perMonth(salaryOnlyTaxes.totalFicaTax),
+      waTax: perMonth(salaryOnlyTaxes.totalWaTax),
       effectiveTaxRate: salaryOnlyTaxes.effectiveTaxRate,
     },
     yearly: {
+      trackedMonths: months,
+      annualSalaryRate,
       grossTotal: totalGrossYearly,
       grossTotalWithUnliquidatedStock: totalGrossWithAllStock,
       grossSalary: cleanSalary,
