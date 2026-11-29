@@ -14,6 +14,8 @@ import {
   HardDrive,
   Copy,
   Check,
+  Scissors,
+  Calendar,
 } from 'lucide-react';
 import { calculateCompensationBreakdown } from './utils/taxCalculator.js';
 import {
@@ -27,6 +29,29 @@ import {
   generateAllYearsCsv,
   downloadCsv,
 } from './utils/csvExport.js';
+import {
+  MONTH_SHORT,
+  isSavedCategory,
+  getTrackedMonths,
+  getTrackedRangeLabel,
+  getUntrackedMonths,
+  getAvailableRange,
+  findFirstGap,
+  splitPeriod,
+  formatPeriodRange,
+  normalizePeriods,
+  getYearlySalarySpent,
+  getYearlySalaryAllocated,
+  getYearlySalarySaved,
+  aggregatePlanCategories,
+  migratePlanToPeriods,
+  periodLength,
+  periodMonthlySpent,
+  sortPeriods,
+  createPeriod,
+  createFullYearPeriod,
+  generatePeriodId,
+} from './utils/periods.js';
 
 const STORAGE_KEY = 'wa_budget_yearly_plans_v1';
 
@@ -283,60 +308,78 @@ function BudgetPieChart({ items, totalBase }) {
   );
 }
 
+function migrateLegacyCategoryList(categories, monthlyNet) {
+  let list = (categories || []).filter((c) => c.id !== 'transportation-car');
+
+  const hasTransport = list.some(
+    (c) =>
+      c.id === 'transportation' ||
+      (c.name || '').toLowerCase() === 'transportation'
+  );
+  const hasCarPayments = list.some(
+    (c) =>
+      c.id === 'car-payments' ||
+      (c.name || '').toLowerCase() === 'car payments'
+  );
+
+  if (!hasTransport) {
+    list = [...list];
+    list.splice(2, 0, {
+      id: 'transportation',
+      name: 'Transportation',
+      recommendedPercent: 5,
+      color: '#06b6d4',
+      isDefault: true,
+      monthlyAmount: Math.round((monthlyNet * 5) / 100),
+    });
+  }
+
+  if (!hasCarPayments) {
+    list = [...list];
+    list.splice(3, 0, {
+      id: 'car-payments',
+      name: 'Car Payments',
+      recommendedPercent: 8,
+      color: '#f97316',
+      isDefault: true,
+      monthlyAmount: Math.round((monthlyNet * 8) / 100),
+    });
+  }
+
+  return list;
+}
+
 function migratePlans(parsed) {
   if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
     const migrated = {};
     for (const key of Object.keys(parsed)) {
-      const plan = parsed[key];
-      if (plan && Array.isArray(plan.categories)) {
-        const id = plan.id || `plan-${key}`;
-        const yr = plan.year || key;
-        const breakdown = calculateCompensationBreakdown(plan.compensation);
+      const rawPlan = parsed[key];
+      const isLegacyPlan = rawPlan && Array.isArray(rawPlan.categories);
+      const isPeriodPlan = rawPlan && Array.isArray(rawPlan.periods);
+      if (isLegacyPlan || isPeriodPlan) {
+        const id = rawPlan.id || `plan-${key}`;
+        const yr = rawPlan.year || key;
+
+        // Convert legacy single-budget plans into a single Jan-Dec period
+        const plan = migratePlanToPeriods({ ...rawPlan, id });
+        const breakdown = calculateCompensationBreakdown(
+          plan.compensation,
+          getTrackedMonths(plan)
+        );
         const monthlyNet = breakdown.monthly.netSalaryTakeHome;
 
-        plan.categories = plan.categories.filter(
-          (c) => c.id !== 'transportation-car'
-        );
-
-        const hasTransport = plan.categories.some(
-          (c) =>
-            c.id === 'transportation' ||
-            c.name.toLowerCase() === 'transportation'
-        );
-        const hasCarPayments = plan.categories.some(
-          (c) =>
-            c.id === 'car-payments' ||
-            c.name.toLowerCase() === 'car payments'
-        );
-
-        if (!hasTransport) {
-          plan.categories.splice(2, 0, {
-            id: 'transportation',
-            name: 'Transportation',
-            recommendedPercent: 5,
-            color: '#06b6d4',
-            isDefault: true,
-            monthlyAmount: Math.round((monthlyNet * 5) / 100),
-          });
-        }
-
-        if (!hasCarPayments) {
-          plan.categories.splice(3, 0, {
-            id: 'car-payments',
-            name: 'Car Payments',
-            recommendedPercent: 8,
-            color: '#f97316',
-            isDefault: true,
-            monthlyAmount: Math.round((monthlyNet * 8) / 100),
-          });
-        }
+        plan.periods = plan.periods.map((period) => ({
+          ...period,
+          categories: migrateLegacyCategoryList(period.categories, monthlyNet),
+        }));
 
         if (
           !Array.isArray(plan.bonusCategories) ||
           plan.bonusCategories.length === 0
         ) {
           plan.bonusCategories = buildRecommendedBonusCategories(
-            plan.compensation
+            plan.compensation,
+            getTrackedMonths(plan)
           );
         }
 
@@ -489,6 +532,8 @@ export default function App() {
     () => sortedPlans[0]?.id || 'plan-2026'
   );
   const [syncFeedback, setSyncFeedback] = useState(null); // 'salary' | 'bonus' | null
+  const [activePeriodId, setActivePeriodId] = useState(null);
+  const [splitAtMonth, setSplitAtMonth] = useState(null);
   const [activeMainView, setActiveMainView] = useState('planner'); // 'planner' | 'multi-year'
   const [activeTab, setActiveTab] = useState('monthly'); // 'monthly' | 'yearly'
   const [rangeStartPlanId, setRangeStartPlanId] = useState('');
@@ -608,13 +653,27 @@ export default function App() {
   }, [plans]);
 
   const currentPlan = plans[activePlanId] || sortedPlans[0];
+  const currentPeriods = useMemo(
+    () => sortPeriods(currentPlan?.periods || []),
+    [currentPlan]
+  );
+  const currentPeriod =
+    currentPeriods.find((p) => p.id === activePeriodId) || currentPeriods[0];
+  const trackedMonths = getTrackedMonths(currentPlan);
 
   const taxBreakdown = useMemo(() => {
     if (!currentPlan) return null;
-    return calculateCompensationBreakdown(currentPlan.compensation);
+    return calculateCompensationBreakdown(
+      currentPlan.compensation,
+      getTrackedMonths(currentPlan)
+    );
   }, [currentPlan]);
 
-  if (!currentPlan || !taxBreakdown) return null;
+  if (!currentPlan || !currentPeriod || !taxBreakdown) return null;
+
+  const activeCategories = currentPeriod.categories || [];
+  const activePeriodMonths = periodLength(currentPeriod);
+  const hasMultiplePeriods = currentPeriods.length > 1;
 
   const monthlyNetSalary = taxBreakdown.monthly.netSalaryTakeHome;
   const yearlyNetSalary = taxBreakdown.yearly.netSalary;
@@ -628,16 +687,17 @@ export default function App() {
 
   const isMonthly = activeTab === 'monthly';
   const isMultiYear = activeMainView === 'multi-year';
+  // In the Yearly View, a single-period year is edited as period totals
+  // (monthly x months in the period). Multi-period years are read-only there.
+  const yearlyViewMultiplier = activePeriodMonths;
+  const viewMultiplier = isMonthly ? 1 : yearlyViewMultiplier;
   const activeSalaryTakeHome = isMonthly ? monthlyNetSalary : yearlyNetSalary;
 
-  const totalMonthlySpent = currentPlan.categories.reduce(
-    (sum, c) => sum + (Number(c.monthlyAmount) || 0),
-    0
-  );
-  const totalYearlySalarySpent = totalMonthlySpent * 12;
+  const totalMonthlySpent = periodMonthlySpent(currentPeriod);
+  const totalYearlySalarySpent = getYearlySalarySpent(currentPlan);
   const yearlySalaryAllocated = Math.min(
     yearlyNetSalary,
-    totalYearlySalarySpent
+    getYearlySalaryAllocated(currentPlan, monthlyNetSalary)
   );
   const yearlySalaryLeftover = Math.max(
     0,
@@ -653,22 +713,7 @@ export default function App() {
       ? Math.min(100, (activeSpent / activeSalaryTakeHome) * 100)
       : 0;
 
-  // Combined Investments + Savings (for Yearly View top cards)
-  const isSavedCategory = (c) => {
-    const name = (c.name || '').toLowerCase();
-    return (
-      c.id === 'investments' ||
-      c.id === 'savings' ||
-      c.id === 'bonus-investments' ||
-      c.id === 'bonus-savings' ||
-      name.includes('invest') ||
-      name.includes('saving')
-    );
-  };
-
-  const yearlySalarySaved = currentPlan.categories
-    .filter(isSavedCategory)
-    .reduce((sum, c) => sum + (Number(c.monthlyAmount) || 0) * 12, 0);
+  const yearlySalarySaved = getYearlySalarySaved(currentPlan);
   const yearlySalarySavedPercent =
     yearlyNetSalary > 0
       ? Math.min(100, (yearlySalarySaved / yearlyNetSalary) * 100)
@@ -738,6 +783,19 @@ export default function App() {
     }));
   };
 
+  // Applies an updater to the active period's categories of the current plan
+  const updateCurrentPeriod = (categoriesUpdater) => {
+    const targetPeriodId = currentPeriod.id;
+    updateCurrentPlan((plan) => ({
+      ...plan,
+      periods: (plan.periods || []).map((p) =>
+        p.id === targetPeriodId
+          ? { ...p, categories: categoriesUpdater(p.categories || [], plan) }
+          : p
+      ),
+    }));
+  };
+
   const handleYearChange = (planId, newYearStr) => {
     const cleanStr = String(newYearStr).replace(/-/g, '');
     const nextYear =
@@ -766,22 +824,29 @@ export default function App() {
         ...plan.compensation,
         [field]: safeValue,
       };
-      const nextTax = calculateCompensationBreakdown(nextComp);
+      const nextTax = calculateCompensationBreakdown(
+        nextComp,
+        getTrackedMonths(plan)
+      );
       const nextMonthlyCap = nextTax.monthly.netSalaryTakeHome;
       const nextBonusCap = nextTax.yearly.netBonus;
 
-      const curMonthlySum = plan.categories.reduce(
-        (s, c) => s + (Number(c.monthlyAmount) || 0),
-        0
-      );
-      const nextCategories =
-        curMonthlySum > nextMonthlyCap && curMonthlySum > 0
-          ? plan.categories.map((c) => ({
-              ...c,
-              monthlyAmount:
-                ((Number(c.monthlyAmount) || 0) * nextMonthlyCap) / curMonthlySum,
-            }))
-          : plan.categories;
+      // Scale down any period whose monthly budget exceeds the new take-home
+      const nextPeriods = (plan.periods || []).map((period) => {
+        const cats = period.categories || [];
+        const curMonthlySum = periodMonthlySpent(period);
+        if (!(curMonthlySum > nextMonthlyCap && curMonthlySum > 0)) {
+          return period;
+        }
+        return {
+          ...period,
+          categories: cats.map((c) => ({
+            ...c,
+            monthlyAmount:
+              ((Number(c.monthlyAmount) || 0) * nextMonthlyCap) / curMonthlySum,
+          })),
+        };
+      });
 
       const curBonusList = plan.bonusCategories || [];
       const curBonusSum = curBonusList.reduce(
@@ -800,43 +865,42 @@ export default function App() {
       return {
         ...plan,
         compensation: nextComp,
-        categories: nextCategories,
+        periods: nextPeriods,
         bonusCategories: nextBonusCategories,
       };
     });
   };
 
-  // Salary Category Handlers
+  // Salary Category Handlers (operate on the active period)
   const handleCategoryAmountChange = (id, newAmountInView) => {
-    const monthlyAmount = isMonthly ? newAmountInView : newAmountInView / 12;
-    updateCurrentPlan((plan) => ({
-      ...plan,
-      categories: rebalanceCategories(
-        plan.categories,
+    const monthlyAmount = newAmountInView / viewMultiplier;
+    updateCurrentPeriod((categories) =>
+      rebalanceCategories(
+        categories,
         id,
         monthlyAmount,
         monthlyNetSalary,
         'monthlyAmount'
-      ),
-    }));
+      )
+    );
   };
 
   const handleCategoryPercentChange = (id, newPct) => {
     const clampedPct = Math.max(0, Math.min(100, Number(newPct) || 0));
     const dollarInView = (activeSalaryTakeHome * clampedPct) / 100;
-    const monthlyAmount = isMonthly ? dollarInView : dollarInView / 12;
-    updateCurrentPlan((plan) => ({
-      ...plan,
-      categories: rebalanceCategories(
-        plan.categories,
+    const monthlyAmount = dollarInView / viewMultiplier;
+    updateCurrentPeriod((categories) =>
+      rebalanceCategories(
+        categories,
         id,
         monthlyAmount,
         monthlyNetSalary,
         'monthlyAmount'
-      ),
-    }));
+      )
+    );
   };
 
+  // Renames a category everywhere (all periods of all years)
   const handleCategoryNameChange = (id, newName) => {
     setLastEditedPlanId(currentPlan.id);
     const now = Date.now();
@@ -846,9 +910,12 @@ export default function App() {
         const plan = prev[planId];
         next[planId] = {
           ...plan,
-          categories: (plan.categories || []).map((c) =>
-            c.id === id ? { ...c, name: newName } : c
-          ),
+          periods: (plan.periods || []).map((period) => ({
+            ...period,
+            categories: (period.categories || []).map((c) =>
+              c.id === id ? { ...c, name: newName } : c
+            ),
+          })),
           updatedAt: planId === currentPlan.id ? now : plan.updatedAt,
         };
       }
@@ -856,6 +923,7 @@ export default function App() {
     });
   };
 
+  // Adds a category to every period of every year
   const handleAddCategory = (e) => {
     e.preventDefault();
     const name = newCategoryName.trim();
@@ -863,7 +931,7 @@ export default function App() {
     const pct = Math.max(0, Math.min(100, Number(newCategoryPercent) || 0));
     const color =
       CATEGORY_COLOR_PALETTE[
-        currentPlan.categories.length % CATEGORY_COLOR_PALETTE.length
+        activeCategories.length % CATEGORY_COLOR_PALETTE.length
       ];
     const newId = `cat-${Date.now()}`;
     const now = Date.now();
@@ -873,19 +941,25 @@ export default function App() {
       const next = {};
       for (const planId of Object.keys(prev)) {
         const plan = prev[planId];
-        const breakdown = calculateCompensationBreakdown(plan.compensation);
+        const breakdown = calculateCompensationBreakdown(
+          plan.compensation,
+          getTrackedMonths(plan)
+        );
         const planMonthlyNet = breakdown.monthly.netSalaryTakeHome;
         const planMonthlyAmount = Math.round((planMonthlyNet * pct) / 100);
 
-        const exists = (plan.categories || []).some(
-          (c) => c.id === newId || c.name.toLowerCase() === name.toLowerCase()
-        );
-
-        if (exists) {
-          next[planId] = plan;
-        } else {
+        let changed = false;
+        const nextPeriods = (plan.periods || []).map((period) => {
+          const cats = period.categories || [];
+          const exists = cats.some(
+            (c) =>
+              c.id === newId ||
+              (c.name || '').toLowerCase() === name.toLowerCase()
+          );
+          if (exists) return period;
+          changed = true;
           const withNew = [
-            ...(plan.categories || []),
+            ...cats,
             {
               id: newId,
               name,
@@ -894,8 +968,8 @@ export default function App() {
               monthlyAmount: 0,
             },
           ];
-          next[planId] = {
-            ...plan,
+          return {
+            ...period,
             categories: rebalanceCategories(
               withNew,
               newId,
@@ -903,9 +977,17 @@ export default function App() {
               planMonthlyNet,
               'monthlyAmount'
             ),
-            updatedAt: planId === currentPlan.id ? now : plan.updatedAt || now,
           };
-        }
+        });
+
+        next[planId] = changed
+          ? {
+              ...plan,
+              periods: nextPeriods,
+              updatedAt:
+                planId === currentPlan.id ? now : plan.updatedAt || now,
+            }
+          : plan;
       }
       return next;
     });
@@ -914,19 +996,13 @@ export default function App() {
   };
 
   const handleDeleteCategory = (id) => {
-    updateCurrentPlan((plan) => ({
-      ...plan,
-      categories: plan.categories.filter((c) => c.id !== id),
-    }));
+    updateCurrentPeriod((categories) => categories.filter((c) => c.id !== id));
   };
 
   const handleToggleCategoryLock = (id) => {
-    updateCurrentPlan((plan) => ({
-      ...plan,
-      categories: plan.categories.map((c) =>
-        c.id === id ? { ...c, locked: !c.locked } : c
-      ),
-    }));
+    updateCurrentPeriod((categories) =>
+      categories.map((c) => (c.id === id ? { ...c, locked: !c.locked } : c))
+    );
   };
 
   const handleToggleBonusLock = (id) => {
@@ -939,13 +1015,151 @@ export default function App() {
   };
 
   const handleResetSalaryCategories = () => {
+    updateCurrentPeriod((_categories, plan) =>
+      buildRecommendedCategoriesForSalary(
+        plan.compensation.salary,
+        plan.compensation.filingStatus,
+        getTrackedMonths(plan)
+      )
+    );
+  };
+
+  // Clamps any period's monthly categories down if changing trackedMonths lowered
+  // the monthly net salary take-home below that period's current sum.
+  const clampPeriodsToCompensation = (periods, compensation) => {
+    const normalized = normalizePeriods(periods);
+    const tracked = normalized.reduce((s, p) => s + periodLength(p), 0);
+    const nextTax = calculateCompensationBreakdown(compensation, tracked);
+    const nextMonthlyCap = nextTax.monthly.netSalaryTakeHome;
+    const curBonusSum = 0; // unused here
+    void curBonusSum;
+
+    return normalized.map((period) => {
+      const curSum = periodMonthlySpent(period);
+      if (!(curSum > nextMonthlyCap && curSum > 0)) return period;
+      return {
+        ...period,
+        categories: (period.categories || []).map((c) => ({
+          ...c,
+          monthlyAmount:
+            ((Number(c.monthlyAmount) || 0) * nextMonthlyCap) / curSum,
+        })),
+      };
+    });
+  };
+
+  // Period CRUD Handlers
+  const handlePeriodNameChange = (periodId, newName) => {
     updateCurrentPlan((plan) => ({
       ...plan,
-      categories: buildRecommendedCategoriesForSalary(
-        plan.compensation.salary,
-        plan.compensation.filingStatus
+      periods: (plan.periods || []).map((p) =>
+        p.id === periodId ? { ...p, name: newName } : p
       ),
     }));
+  };
+
+  const handlePeriodRangeChange = (periodId, field, rawMonth) => {
+    updateCurrentPlan((plan) => {
+      const bounds = getAvailableRange(plan.periods || [], periodId);
+      const parsed = Math.round(Number(rawMonth) || 1);
+      const nextPeriods = (plan.periods || []).map((p) => {
+        if (p.id !== periodId) return p;
+        if (field === 'startMonth') {
+          const startMonth = Math.min(
+            p.endMonth,
+            Math.max(bounds.min, parsed)
+          );
+          return { ...p, startMonth };
+        }
+        const endMonth = Math.max(
+          p.startMonth,
+          Math.min(bounds.max, parsed)
+        );
+        return { ...p, endMonth };
+      });
+      return {
+        ...plan,
+        periods: clampPeriodsToCompensation(nextPeriods, plan.compensation),
+      };
+    });
+  };
+
+  const handleSplitPeriod = (atMonth) => {
+    const month = Math.round(Number(atMonth));
+    if (
+      !currentPeriod ||
+      !(month > currentPeriod.startMonth && month <= currentPeriod.endMonth)
+    ) {
+      return;
+    }
+    const newId = generatePeriodId();
+    updateCurrentPlan((plan) => {
+      const existingCount = (plan.periods || []).length;
+      const preRenamed = (plan.periods || []).map((p) =>
+        p.id === currentPeriod.id && p.name === 'Full Year'
+          ? { ...p, name: 'Period 1' }
+          : p
+      );
+      const nextName =
+        currentPeriod.name === 'Full Year'
+          ? 'Period 2'
+          : `Period ${existingCount + 1}`;
+      const split = splitPeriod(
+        preRenamed,
+        currentPeriod.id,
+        month,
+        newId,
+        nextName
+      );
+      return {
+        ...plan,
+        periods: clampPeriodsToCompensation(split, plan.compensation),
+      };
+    });
+    setActivePeriodId(newId);
+    setSplitAtMonth(null);
+  };
+
+  const handleAddPeriod = () => {
+    const gap = findFirstGap(currentPeriods);
+    if (!gap) return;
+    const newId = generatePeriodId();
+    updateCurrentPlan((plan) => {
+      const templateCats = (currentPeriod?.categories || []).map((c) => {
+        const { locked, ...rest } = c;
+        return rest;
+      });
+      const added = [
+        ...(plan.periods || []),
+        createPeriod({
+          id: newId,
+          name: `Period ${(plan.periods || []).length + 1}`,
+          startMonth: gap.startMonth,
+          endMonth: gap.endMonth,
+          categories: templateCats,
+        }),
+      ];
+      return {
+        ...plan,
+        periods: clampPeriodsToCompensation(added, plan.compensation),
+      };
+    });
+    setActivePeriodId(newId);
+  };
+
+  const handleDeletePeriod = (periodId) => {
+    if (currentPeriods.length <= 1) return;
+    const remaining = currentPeriods.filter((p) => p.id !== periodId);
+    updateCurrentPlan((plan) => ({
+      ...plan,
+      periods: clampPeriodsToCompensation(
+        (plan.periods || []).filter((p) => p.id !== periodId),
+        plan.compensation
+      ),
+    }));
+    if (currentPeriod.id === periodId && remaining[0]) {
+      setActivePeriodId(remaining[0].id);
+    }
   };
 
   // Bonus Category Handlers (Yearly View)
@@ -1013,7 +1227,10 @@ export default function App() {
       const next = {};
       for (const planId of Object.keys(prev)) {
         const plan = prev[planId];
-        const breakdown = calculateCompensationBreakdown(plan.compensation);
+        const breakdown = calculateCompensationBreakdown(
+          plan.compensation,
+          getTrackedMonths(plan)
+        );
         const planNetBonus = breakdown.yearly.netBonus;
         const planYearlyAmount = Math.round((planNetBonus * pct) / 100);
 
@@ -1063,15 +1280,21 @@ export default function App() {
   const handleResetBonusCategories = () => {
     updateCurrentPlan((plan) => ({
       ...plan,
-      bonusCategories: buildRecommendedBonusCategories(plan.compensation),
+      bonusCategories: buildRecommendedBonusCategories(
+        plan.compensation,
+        getTrackedMonths(plan)
+      ),
     }));
   };
 
-  // Sync active year salary categories across all other existing years
+  // Sync active period's salary categories to every period of all other years
+  // (leaves sibling periods in the current year untouched so custom splits stay distinct)
   const handleSyncSalaryCategoriesToAllYears = () => {
     const sourcePlan = currentPlan;
+    const sourceCategories = currentPeriod.categories || [];
     const sourceBreakdown = calculateCompensationBreakdown(
-      sourcePlan.compensation
+      sourcePlan.compensation,
+      getTrackedMonths(sourcePlan)
     );
     const sourceMonthlyNet = sourceBreakdown.monthly.netSalaryTakeHome;
     const now = Date.now();
@@ -1085,11 +1308,12 @@ export default function App() {
         }
         const targetPlan = prev[planId];
         const targetBreakdown = calculateCompensationBreakdown(
-          targetPlan.compensation
+          targetPlan.compensation,
+          getTrackedMonths(targetPlan)
         );
         const targetMonthlyNet = targetBreakdown.monthly.netSalaryTakeHome;
 
-        const targetCategories = (sourcePlan.categories || []).map((c) => {
+        const targetCategories = sourceCategories.map((c) => {
           const pct =
             sourceMonthlyNet > 0
               ? (Number(c.monthlyAmount) || 0) / sourceMonthlyNet
@@ -1102,7 +1326,10 @@ export default function App() {
 
         next[planId] = {
           ...targetPlan,
-          categories: targetCategories,
+          periods: (targetPlan.periods || []).map((period) => ({
+            ...period,
+            categories: targetCategories.map((c) => ({ ...c })),
+          })),
           updatedAt: now,
         };
       }
@@ -1117,7 +1344,8 @@ export default function App() {
   const handleSyncBonusCategoriesToAllYears = () => {
     const sourcePlan = currentPlan;
     const sourceBreakdown = calculateCompensationBreakdown(
-      sourcePlan.compensation
+      sourcePlan.compensation,
+      getTrackedMonths(sourcePlan)
     );
     const sourceNetBonus = sourceBreakdown.yearly.netBonus;
     const now = Date.now();
@@ -1131,7 +1359,8 @@ export default function App() {
         }
         const targetPlan = prev[planId];
         const targetBreakdown = calculateCompensationBreakdown(
-          targetPlan.compensation
+          targetPlan.compensation,
+          getTrackedMonths(targetPlan)
         );
         const targetNetBonus = targetBreakdown.yearly.netBonus;
 
@@ -1166,6 +1395,7 @@ export default function App() {
     const maxYear = years.length > 0 ? Math.max(...years) : 2025;
     const nextYear = String(maxYear + 1);
     const newId = `plan-${Date.now()}`;
+    const newPeriodId = generatePeriodId();
 
     // Select the most recently edited plan as the blueprint
     const allPlans = Object.values(plans);
@@ -1179,29 +1409,32 @@ export default function App() {
     const baseComp = {
       ...(mostRecentlyEditedPlan.compensation || currentPlan.compensation),
     };
-    const newBreakdown = calculateCompensationBreakdown(baseComp);
+    const newBreakdown = calculateCompensationBreakdown(baseComp, 12);
     const newMonthlyNet = newBreakdown.monthly.netSalaryTakeHome;
     const newNetBonus = newBreakdown.yearly.netBonus;
 
     const sourceBreakdown = calculateCompensationBreakdown(
-      mostRecentlyEditedPlan.compensation
+      mostRecentlyEditedPlan.compensation,
+      getTrackedMonths(mostRecentlyEditedPlan)
     );
     const sourceMonthlyNet = sourceBreakdown.monthly.netSalaryTakeHome;
     const sourceNetBonus = sourceBreakdown.yearly.netBonus;
 
-    // Scale category amounts proportionally from the most recently edited year
-    const scaledCategories = (mostRecentlyEditedPlan.categories || []).map(
-      (c) => {
-        const pct =
-          sourceMonthlyNet > 0
-            ? (Number(c.monthlyAmount) || 0) / sourceMonthlyNet
-            : 0;
-        return {
-          ...c,
-          monthlyAmount: Math.round(newMonthlyNet * pct),
-        };
-      }
-    );
+    // Use the latest period in the source year as the blueprint for the new full year
+    const sourcePeriods = sortPeriods(mostRecentlyEditedPlan.periods || []);
+    const blueprintPeriod =
+      sourcePeriods[sourcePeriods.length - 1] || currentPeriod;
+
+    const scaledCategories = (blueprintPeriod?.categories || []).map((c) => {
+      const pct =
+        sourceMonthlyNet > 0
+          ? (Number(c.monthlyAmount) || 0) / sourceMonthlyNet
+          : 0;
+      return {
+        ...c,
+        monthlyAmount: Math.round(newMonthlyNet * pct),
+      };
+    });
 
     const scaledBonusCategories = (
       mostRecentlyEditedPlan.bonusCategories || []
@@ -1223,13 +1456,14 @@ export default function App() {
         id: newId,
         year: nextYear,
         compensation: baseComp,
-        categories: scaledCategories,
+        periods: [createFullYearPeriod(scaledCategories, newPeriodId)],
         bonusCategories: scaledBonusCategories,
         updatedAt: now,
       },
     }));
     setLastEditedPlanId(newId);
     setActivePlanId(newId);
+    setActivePeriodId(newPeriodId);
   };
 
   const handleDeleteYear = (idToDelete) => {
@@ -1245,14 +1479,24 @@ export default function App() {
     }
   };
 
-  const salaryPieItems = currentPlan.categories.map((c) => ({
-    id: c.id,
-    name: c.name,
-    color: c.color,
-    amount: isMonthly
-      ? Number(c.monthlyAmount) || 0
-      : (Number(c.monthlyAmount) || 0) * 12,
-  }));
+  const aggregatedSalaryCategories = useMemo(
+    () => aggregatePlanCategories(currentPlan),
+    [currentPlan]
+  );
+
+  const salaryPieItems = isMonthly
+    ? activeCategories.map((c) => ({
+        id: c.id,
+        name: c.name,
+        color: c.color,
+        amount: Number(c.monthlyAmount) || 0,
+      }))
+    : aggregatedSalaryCategories.map((item) => ({
+        id: item.id,
+        name: item.name,
+        color: item.color,
+        amount: item.yearlyAmount,
+      }));
 
   const bonusPieItems = bonusCategories.map((c) => ({
     id: c.id,
@@ -1264,24 +1508,24 @@ export default function App() {
   const combinedBreakdownItems = useMemo(() => {
     const mergedMap = new Map();
 
-    (currentPlan.categories || []).forEach((c) => {
-      const yearlyAmt = (Number(c.monthlyAmount) || 0) * 12;
-      const key = (c.name || '').trim().toLowerCase() || c.id;
+    aggregatedSalaryCategories.forEach((item) => {
+      const yearlyAmt = item.yearlyAmount;
+      const key = item.key;
       if (mergedMap.has(key)) {
         const existing = mergedMap.get(key);
         existing.monthlyYearlyAmount += yearlyAmt;
         existing.amount += yearlyAmt;
-        existing.isSaved = existing.isSaved || isSavedCategory(c);
+        existing.isSaved = existing.isSaved || item.isSaved;
       } else {
         mergedMap.set(key, {
-          id: `combined-${c.id}`,
-          name: c.name,
-          color: c.color,
+          id: `combined-${item.id}`,
+          name: item.name,
+          color: item.color,
           monthlyYearlyAmount: yearlyAmt,
           bonusYearlyAmount: 0,
           stockYearlyAmount: 0,
           amount: yearlyAmt,
-          isSaved: isSavedCategory(c),
+          isSaved: item.isSaved,
         });
       }
     });
@@ -1323,7 +1567,7 @@ export default function App() {
 
     return Array.from(mergedMap.values());
   }, [
-    currentPlan.categories,
+    aggregatedSalaryCategories,
     bonusCategories,
     isStockLiquidatable,
     yearlyNetStock,
@@ -1364,11 +1608,17 @@ export default function App() {
     let totalUnliquidatedStock = 0;
     let totalLeftover = 0;
     let totalTakeHome = 0;
+    let totalTrackedMonths = 0;
 
     const categoryTotalsMap = new Map();
 
     const perYearRows = selectedPlans.map((plan) => {
-      const breakdown = calculateCompensationBreakdown(plan.compensation);
+      const yrTrackedMonths = getTrackedMonths(plan);
+      const yrRangeLabel = getTrackedRangeLabel(plan);
+      const breakdown = calculateCompensationBreakdown(
+        plan.compensation,
+        yrTrackedMonths
+      );
       const yrNetSalary = breakdown.yearly.netSalary;
       const yrNetBonus = breakdown.yearly.netBonus;
       const yrNetStock = breakdown.yearly.netStock;
@@ -1377,12 +1627,12 @@ export default function App() {
         plan.compensation?.stockLiquidatable !== false;
       const yrNetTotal = breakdown.yearly.netTotalTakeHome;
 
-      const cats = plan.categories || [];
       const bCats = plan.bonusCategories || [];
 
-      const yrSalarySpent =
-        cats.reduce((s, c) => s + (Number(c.monthlyAmount) || 0), 0) * 12;
-      const yrSalaryAllocated = Math.min(yrNetSalary, yrSalarySpent);
+      const yrSalaryAllocated = Math.min(
+        yrNetSalary,
+        getYearlySalaryAllocated(plan, breakdown.monthly.netSalaryTakeHome)
+      );
       const yrSalaryLeftover = Math.max(0, yrNetSalary - yrSalaryAllocated);
 
       const yrBonusSpent = bCats.reduce(
@@ -1392,9 +1642,7 @@ export default function App() {
       const yrBonusAllocated = Math.min(yrNetBonus, yrBonusSpent);
       const yrBonusLeftover = Math.max(0, yrNetBonus - yrBonusAllocated);
 
-      const yrSalarySaved = cats
-        .filter(isSavedCategory)
-        .reduce((s, c) => s + (Number(c.monthlyAmount) || 0) * 12, 0);
+      const yrSalarySaved = getYearlySalarySaved(plan);
 
       const yrBonusSaved = bCats
         .filter(isSavedCategory)
@@ -1416,28 +1664,31 @@ export default function App() {
       }
       totalLeftover += yrLeftover;
       totalTakeHome += yrNetTotal;
+      totalTrackedMonths += yrTrackedMonths;
 
-      // Aggregate saved categories across years
-      cats.filter(isSavedCategory).forEach((c) => {
-        const amt = (Number(c.monthlyAmount) || 0) * 12;
-        if (amt <= 0) return;
-        const key = (c.name || '').trim().toLowerCase() || c.id;
-        if (categoryTotalsMap.has(key)) {
-          const ex = categoryTotalsMap.get(key);
-          ex.salaryAmount += amt;
-          ex.amount += amt;
-        } else {
-          categoryTotalsMap.set(key, {
-            id: `multi-cat-${key}`,
-            name: c.name,
-            color: c.color,
-            salaryAmount: amt,
-            bonusAmount: 0,
-            stockAmount: 0,
-            amount: amt,
-          });
-        }
-      });
+      // Aggregate saved categories across years (period-aware)
+      aggregatePlanCategories(plan)
+        .filter((item) => item.isSaved)
+        .forEach((item) => {
+          const amt = item.yearlyAmount;
+          if (amt <= 0) return;
+          const key = item.key;
+          if (categoryTotalsMap.has(key)) {
+            const ex = categoryTotalsMap.get(key);
+            ex.salaryAmount += amt;
+            ex.amount += amt;
+          } else {
+            categoryTotalsMap.set(key, {
+              id: `multi-cat-${key}`,
+              name: item.name,
+              color: item.color,
+              salaryAmount: amt,
+              bonusAmount: 0,
+              stockAmount: 0,
+              amount: amt,
+            });
+          }
+        });
 
       bCats.filter(isSavedCategory).forEach((c) => {
         const amt = Number(c.yearlyAmount) || 0;
@@ -1482,6 +1733,8 @@ export default function App() {
       return {
         id: plan.id,
         year: plan.year || '----',
+        yrTrackedMonths,
+        yrRangeLabel,
         yrNetTotal,
         yrSalarySaved,
         yrBonusSaved,
@@ -1506,6 +1759,7 @@ export default function App() {
       startYearLabel: selectedPlans[0]?.year || '----',
       endYearLabel: selectedPlans[selectedPlans.length - 1]?.year || '----',
       yearCount: selectedPlans.length,
+      totalTrackedMonths,
       totalSaved: cumulativeSaved,
       totalNetWorth: cumulativeNetWorth,
       totalSalarySaved,
@@ -1696,11 +1950,26 @@ export default function App() {
           <div className="flex items-center gap-2 overflow-x-auto flex-1 py-1 scroll-smooth">
             {sortedPlans.map((plan) => {
               const active = plan.id === currentPlan.id;
+              const planTracked = getTrackedMonths(plan);
+              const planPeriodCount = (plan.periods || []).length;
+              const badgeText =
+                planTracked < 12
+                  ? planTracked === 1
+                    ? getTrackedRangeLabel(plan)
+                    : `${planTracked} mo`
+                  : planPeriodCount > 1
+                    ? `${planPeriodCount} periods`
+                    : null;
+
               return (
                 <div
                   key={plan.id}
                   onClick={() => {
-                    setActivePlanId(plan.id);
+                    if (plan.id !== currentPlan.id) {
+                      setActivePlanId(plan.id);
+                      setActivePeriodId(null);
+                      setSplitAtMonth(null);
+                    }
                     if (isMultiYear) setActiveMainView('planner');
                   }}
                   className={`inline-flex items-center shrink-0 rounded-xl text-sm font-semibold transition cursor-pointer ${
@@ -1710,27 +1979,43 @@ export default function App() {
                   }`}
                 >
                   {active && !isMultiYear ? (
-                    <input
-                      type="number"
-                      min="0"
-                      value={plan.year}
-                      onKeyDown={(e) => {
-                        if (e.key === '-') e.preventDefault();
-                      }}
-                      onChange={(e) => handleYearChange(plan.id, e.target.value)}
-                      aria-label="Edit Year"
-                      className="w-18 px-2.5 py-2 bg-transparent text-white font-bold text-center focus:outline-none"
-                    />
+                    <div className="inline-flex items-center">
+                      <input
+                        type="number"
+                        min="0"
+                        value={plan.year}
+                        onKeyDown={(e) => {
+                          if (e.key === '-') e.preventDefault();
+                        }}
+                        onChange={(e) => handleYearChange(plan.id, e.target.value)}
+                        aria-label="Edit Year"
+                        className="w-18 px-2.5 py-2 bg-transparent text-white font-bold text-center focus:outline-none"
+                      />
+                      {badgeText && (
+                        <span className="pr-2 text-[11px] font-semibold text-blue-100">
+                          · {badgeText}
+                        </span>
+                      )}
+                    </div>
                   ) : (
                     <button
                       type="button"
                       onClick={() => {
-                        setActivePlanId(plan.id);
+                        if (plan.id !== currentPlan.id) {
+                          setActivePlanId(plan.id);
+                          setActivePeriodId(null);
+                          setSplitAtMonth(null);
+                        }
                         if (isMultiYear) setActiveMainView('planner');
                       }}
-                      className="px-3.5 py-2 cursor-pointer"
+                      className="px-3.5 py-2 cursor-pointer inline-flex items-center gap-1"
                     >
-                      {plan.year || '----'}
+                      <span>{plan.year || '----'}</span>
+                      {badgeText && (
+                        <span className="text-[11px] font-medium text-slate-500">
+                          · {badgeText}
+                        </span>
+                      )}
                     </button>
                   )}
                   {sortedPlans.length > 1 && (
@@ -1762,6 +2047,318 @@ export default function App() {
             <Plus className="w-4 h-4" /> Year
           </button>
         </div>
+
+        {/* Budget Periods Section */}
+        {!isMultiYear && (() => {
+          const PERIOD_PALETTE = [
+            '#2563eb', // blue-600
+            '#7c3aed', // violet-600
+            '#0d9488', // teal-600
+            '#ea580c', // orange-600
+            '#db2777', // pink-600
+            '#4f46e5', // indigo-600
+          ];
+          const activeBounds = getAvailableRange(
+            currentPeriods,
+            currentPeriod.id
+          );
+          const firstGap = findFirstGap(currentPeriods);
+          const untrackedMonths = getUntrackedMonths(currentPeriods);
+          const effectiveSplitMonth =
+            splitAtMonth &&
+            splitAtMonth > currentPeriod.startMonth &&
+            splitAtMonth <= currentPeriod.endMonth
+              ? splitAtMonth
+              : Math.min(
+                  currentPeriod.endMonth,
+                  currentPeriod.startMonth +
+                    Math.max(1, Math.floor(activePeriodMonths / 2))
+                );
+
+          return (
+            <div className="bg-white rounded-2xl p-6 shadow-xs border border-slate-200/80 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <Calendar className="w-4 h-4 text-blue-600" />
+                  <h2 className="text-base font-bold text-slate-900">
+                    Budget Periods ({currentPlan.year || '----'})
+                  </h2>
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-xs font-semibold border ${
+                      trackedMonths === 12
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-amber-50 text-amber-800 border-amber-200'
+                    }`}
+                  >
+                    Tracking {trackedMonths} of 12 months ·{' '}
+                    {getTrackedRangeLabel(currentPlan)}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={!firstGap}
+                  onClick={handleAddPeriod}
+                  title={
+                    firstGap
+                      ? `Create a budget period covering ${formatPeriodRange(firstGap)}`
+                      : 'All 12 months are covered — shrink a period or use Split below to add another'
+                  }
+                  className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold transition ${
+                    firstGap
+                      ? 'bg-blue-50 text-blue-700 hover:bg-blue-100 cursor-pointer'
+                      : 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                  }`}
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>
+                    {firstGap
+                      ? `Add Period (${formatPeriodRange(firstGap)})`
+                      : 'Period'}
+                  </span>
+                </button>
+              </div>
+
+              {/* 12-Month Visual Timeline */}
+              <div className="grid grid-cols-6 sm:grid-cols-12 gap-1.5">
+                {MONTH_SHORT.map((label, idx) => {
+                  const monthNum = idx + 1;
+                  const pIdx = currentPeriods.findIndex(
+                    (p) => monthNum >= p.startMonth && monthNum <= p.endMonth
+                  );
+                  const owner = pIdx >= 0 ? currentPeriods[pIdx] : null;
+                  const isSelected = owner && owner.id === currentPeriod.id;
+                  const color =
+                    pIdx >= 0
+                      ? PERIOD_PALETTE[pIdx % PERIOD_PALETTE.length]
+                      : null;
+
+                  if (!owner) {
+                    return (
+                      <div
+                        key={label}
+                        title={`${label}: Untracked (no salary or spending counted)`}
+                        className="py-2 px-1 rounded-lg border border-dashed border-slate-300 bg-slate-50 text-center select-none"
+                      >
+                        <div className="text-[11px] font-semibold text-slate-400">
+                          {label}
+                        </div>
+                        <div className="text-[9px] font-medium text-slate-400 truncate">
+                          Off
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <button
+                      key={label}
+                      type="button"
+                      onClick={() => {
+                        setActivePeriodId(owner.id);
+                        setSplitAtMonth(null);
+                      }}
+                      title={`${label}: ${owner.name} (${formatPeriodRange(owner)})`}
+                      style={{
+                        backgroundColor: isSelected ? color : `${color}18`,
+                        borderColor: isSelected ? color : `${color}55`,
+                        color: isSelected ? '#ffffff' : '#0f172a',
+                      }}
+                      className={`py-2 px-1 rounded-lg border text-center transition cursor-pointer ${
+                        isSelected ? 'shadow-xs font-bold' : 'hover:opacity-90'
+                      }`}
+                    >
+                      <div className="text-[11px] font-bold">{label}</div>
+                      <div
+                        className={`text-[9px] truncate px-0.5 ${
+                          isSelected ? 'text-white/90' : 'text-slate-600'
+                        }`}
+                      >
+                        {owner.name}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Period Selector Chips */}
+              <div className="flex flex-wrap items-center gap-2">
+                {currentPeriods.map((period, idx) => {
+                  const selected = period.id === currentPeriod.id;
+                  const pLen = periodLength(period);
+                  const color = PERIOD_PALETTE[idx % PERIOD_PALETTE.length];
+                  return (
+                    <button
+                      key={period.id}
+                      type="button"
+                      onClick={() => {
+                        setActivePeriodId(period.id);
+                        setSplitAtMonth(null);
+                      }}
+                      className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                        selected
+                          ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: color }}
+                      />
+                      <span>{period.name || 'Unnamed'}</span>
+                      <span
+                        className={
+                          selected ? 'text-slate-300' : 'text-slate-400'
+                        }
+                      >
+                        · {formatPeriodRange(period)} ({pLen}{' '}
+                        {pLen === 1 ? 'mo' : 'mos'})
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Active Period Controls */}
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <input
+                    type="text"
+                    aria-label="Period Name"
+                    value={currentPeriod.name}
+                    onChange={(e) =>
+                      handlePeriodNameChange(currentPeriod.id, e.target.value)
+                    }
+                    placeholder="Period name..."
+                    className="w-40 sm:w-44 bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-bold text-slate-900 focus:outline-none focus:border-blue-600"
+                  />
+
+                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600">
+                    <span className="text-slate-400 uppercase tracking-wider text-[11px]">
+                      From
+                    </span>
+                    <select
+                      aria-label="Period Start Month"
+                      value={currentPeriod.startMonth}
+                      onChange={(e) =>
+                        handlePeriodRangeChange(
+                          currentPeriod.id,
+                          'startMonth',
+                          e.target.value
+                        )
+                      }
+                      className="bg-white border border-slate-300 rounded-lg px-2 py-1.5 font-bold text-slate-900 focus:outline-none focus:border-blue-600 cursor-pointer"
+                    >
+                      {MONTH_SHORT.map((mName, idx) => {
+                        const m = idx + 1;
+                        if (m < activeBounds.min || m > currentPeriod.endMonth) {
+                          return null;
+                        }
+                        return (
+                          <option key={mName} value={m}>
+                            {mName}
+                          </option>
+                        );
+                      })}
+                    </select>
+
+                    <span className="text-slate-400 uppercase tracking-wider text-[11px]">
+                      To
+                    </span>
+                    <select
+                      aria-label="Period End Month"
+                      value={currentPeriod.endMonth}
+                      onChange={(e) =>
+                        handlePeriodRangeChange(
+                          currentPeriod.id,
+                          'endMonth',
+                          e.target.value
+                        )
+                      }
+                      className="bg-white border border-slate-300 rounded-lg px-2 py-1.5 font-bold text-slate-900 focus:outline-none focus:border-blue-600 cursor-pointer"
+                    >
+                      {MONTH_SHORT.map((mName, idx) => {
+                        const m = idx + 1;
+                        if (
+                          m < currentPeriod.startMonth ||
+                          m > activeBounds.max
+                        ) {
+                          return null;
+                        }
+                        return (
+                          <option key={mName} value={m}>
+                            {mName}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {activePeriodMonths > 1 && (
+                    <div className="inline-flex items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2 py-1">
+                      <span className="text-[11px] font-semibold text-slate-500">
+                        Split at
+                      </span>
+                      <select
+                        aria-label="Split Period Month"
+                        value={effectiveSplitMonth}
+                        onChange={(e) =>
+                          setSplitAtMonth(Number(e.target.value))
+                        }
+                        className="text-xs font-bold text-slate-900 bg-transparent focus:outline-none cursor-pointer"
+                      >
+                        {MONTH_SHORT.map((mName, idx) => {
+                          const m = idx + 1;
+                          if (
+                            m <= currentPeriod.startMonth ||
+                            m > currentPeriod.endMonth
+                          ) {
+                            return null;
+                          }
+                          return (
+                            <option key={mName} value={m}>
+                              {mName}
+                            </option>
+                          );
+                        })}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => handleSplitPeriod(effectiveSplitMonth)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700 transition cursor-pointer"
+                      >
+                        <Scissors className="w-3 h-3" />
+                        <span>Split</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {currentPeriods.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => handleDeletePeriod(currentPeriod.id)}
+                      title="Delete this period (its months become untracked)"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-red-600 hover:bg-red-50 transition cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete Period</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {untrackedMonths.length > 0 && (
+                <div className="text-xs text-amber-800 bg-amber-50/70 border border-amber-200/80 rounded-xl px-3.5 py-2">
+                  Untracked months ({untrackedMonths.map((m) => MONTH_SHORT[m - 1]).join(', ')}):
+                  salary and taxes for {currentPlan.year} are prorated to the{' '}
+                  <span className="font-bold">{trackedMonths} tracked {trackedMonths === 1 ? 'month' : 'months'}</span>.
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Income Inputs */}
         {!isMultiYear && (
@@ -1810,7 +2407,7 @@ export default function App() {
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
               <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
-                Salary / Yr
+                Salary / Yr (Annual Rate)
               </label>
               <EditableNumberInput
                 prefix="$"
@@ -1818,6 +2415,12 @@ export default function App() {
                 value={currentPlan.compensation.salary}
                 onChange={(val) => handleCompChange('salary', val)}
               />
+              {trackedMonths < 12 && (
+                <div className="mt-1 text-[11px] text-blue-700 font-medium">
+                  Prorated ({trackedMonths} {trackedMonths === 1 ? 'mo' : 'mos'}): $
+                  {formatMoney(taxBreakdown.yearly.grossSalary)} gross earned
+                </div>
+              )}
             </div>
 
             <div>
@@ -1929,7 +2532,9 @@ export default function App() {
 
               <div>
                 <div className="text-xs text-slate-400">
-                  Total Yearly Take-Home
+                  {trackedMonths < 12
+                    ? `Total Take-Home (${trackedMonths} mo)`
+                    : 'Total Yearly Take-Home'}
                 </div>
                 <div className="text-xl font-bold text-emerald-400">
                   ${formatMoney(yearlyNetTotal)}/yr
@@ -2123,12 +2728,12 @@ export default function App() {
                   <div className="text-[11px] text-slate-500 mt-1">
                     ~$
                     {formatMoney(
-                      multiYearData.yearCount > 0
+                      multiYearData.totalTrackedMonths > 0
                         ? multiYearData.totalSaved /
-                            (multiYearData.yearCount * 12)
+                            multiYearData.totalTrackedMonths
                         : 0
                     )}
-                    /mo average
+                    /mo average ({multiYearData.totalTrackedMonths} mo tracked)
                   </div>
                 </div>
 
@@ -2232,6 +2837,8 @@ export default function App() {
                       key={row.id}
                       onClick={() => {
                         setActivePlanId(row.id);
+                        setActivePeriodId(null);
+                        setSplitAtMonth(null);
                         setActiveMainView('planner');
                       }}
                       title={`Click to open ${row.year} in Budget Planner`}
@@ -2243,10 +2850,17 @@ export default function App() {
                     >
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                         <div>
-                          <div className="flex items-center gap-2.5">
+                          <div className="flex flex-wrap items-center gap-2.5">
                             <span className="px-2.5 py-0.5 rounded-lg bg-slate-900 text-white text-xs font-bold">
                               {row.year}
                             </span>
+                            {row.yrTrackedMonths < 12 && (
+                              <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-semibold">
+                                {row.yrTrackedMonths}{' '}
+                                {row.yrTrackedMonths === 1 ? 'mo' : 'mos'} (
+                                {row.yrRangeLabel})
+                              </span>
+                            )}
                             <span className="font-bold text-slate-900">
                               +${formatMoney(row.yrSaved)} saved
                             </span>
@@ -2390,16 +3004,30 @@ export default function App() {
         {/* Salary Spending Card */}
         {!isMultiYear && (
         <div className="bg-white rounded-2xl p-6 shadow-xs border border-slate-200/80 space-y-6">
-          <div className="flex items-center justify-between">
-            <h2 className="text-base font-bold text-slate-900">
-              {isMonthly ? 'Monthly Salary Budget' : 'Yearly Salary Budget'}
-            </h2>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h2 className="text-base font-bold text-slate-900">
+                {isMonthly
+                  ? `Monthly Salary Budget — ${currentPeriod.name || 'Period'}`
+                  : 'Yearly Salary Budget'}
+              </h2>
+              <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-600">
+                {isMonthly
+                  ? `${formatPeriodRange(currentPeriod)} · ${activePeriodMonths} ${
+                      activePeriodMonths === 1 ? 'mo' : 'mos'
+                    }`
+                  : `${getTrackedRangeLabel(currentPlan)} · ${trackedMonths} ${
+                      trackedMonths === 1 ? 'mo' : 'mos'
+                    }`}
+              </span>
+            </div>
+
             <div className="flex items-center gap-2">
-              {sortedPlans.length > 1 && (
+              {sortedPlans.length > 1 && (isMonthly || !hasMultiplePeriods) && (
                 <button
                   type="button"
                   onClick={handleSyncSalaryCategoriesToAllYears}
-                  title="Copy these categories to all other budget years (scaled to each year's net salary)"
+                  title="Copy this period's categories to every period of all other budget years (scaled to each year's net salary)"
                   className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 transition cursor-pointer"
                 >
                   {syncFeedback === 'salary' ? (
@@ -2415,16 +3043,54 @@ export default function App() {
                   )}
                 </button>
               )}
-              <button
-                type="button"
-                onClick={handleResetSalaryCategories}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                Reset
-              </button>
+              {isMonthly || !hasMultiplePeriods ? (
+                <button
+                  type="button"
+                  onClick={handleResetSalaryCategories}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Reset
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('monthly')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 transition cursor-pointer"
+                >
+                  Edit periods in Monthly View
+                </button>
+              )}
             </div>
           </div>
+
+          {isMonthly && hasMultiplePeriods && (
+            <div className="flex flex-wrap items-center gap-2 pb-1">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                Editing Period:
+              </span>
+              {currentPeriods.map((p) => {
+                const selected = p.id === currentPeriod.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => {
+                      setActivePeriodId(p.id);
+                      setSplitAtMonth(null);
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                      selected
+                        ? 'bg-blue-600 text-white shadow-xs'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    {p.name || 'Unnamed'} ({formatPeriodRange(p)})
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           <div
             className={`grid grid-cols-1 ${
@@ -2488,127 +3154,203 @@ export default function App() {
             totalBase={activeSalaryTakeHome}
           />
 
-          <div className="space-y-3">
-            {currentPlan.categories.map((cat) => {
-              const monthlyAmt = Number(cat.monthlyAmount) || 0;
-              const viewAmount = Math.round(
-                isMonthly ? monthlyAmt : monthlyAmt * 12
-              );
-              const pct =
-                activeSalaryTakeHome > 0
-                  ? Math.round(((viewAmount / activeSalaryTakeHome) * 100) * 10) /
-                    10
-                  : 0;
+          {!isMonthly && hasMultiplePeriods ? (
+            <div className="space-y-3">
+              <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200 text-xs text-blue-900 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Combined yearly totals across{' '}
+                  <span className="font-bold">
+                    {currentPeriods.length} custom periods
+                  </span>{' '}
+                  ({trackedMonths} months tracked). Click a period pill to edit its
+                  monthly budget.
+                </span>
+              </div>
 
-              return (
-                <div
-                  key={cat.id}
-                  className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+              {aggregatedSalaryCategories.map((item) => {
+                const pct =
+                  activeSalaryTakeHome > 0
+                    ? Math.round(
+                        ((item.yearlyAmount / activeSalaryTakeHome) * 100) * 10
+                      ) / 10
+                    : 0;
+                return (
+                  <div
+                    key={item.key}
+                    className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-2.5">
+                        <span
+                          className="w-3.5 h-3.5 rounded-full shrink-0"
+                          style={{ backgroundColor: item.color }}
+                        />
+                        <span className="font-semibold text-slate-900">
+                          {item.name}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 pl-6">
+                        {item.byPeriod.map((bp) => (
+                          <button
+                            key={bp.periodId}
+                            type="button"
+                            onClick={() => {
+                              setActivePeriodId(bp.periodId);
+                              setSplitAtMonth(null);
+                              setActiveTab('monthly');
+                            }}
+                            title={`Edit ${bp.periodName} (${bp.range}) in Monthly View`}
+                            className="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-[11px] font-medium text-slate-700 hover:border-blue-400 hover:text-blue-700 transition cursor-pointer"
+                          >
+                            {bp.periodName} ({bp.range}): $
+                            {formatMoney(bp.monthlyAmount)}/mo × {bp.months}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="sm:text-right shrink-0">
+                      <div className="text-base font-bold text-slate-900">
+                        ${formatMoney(item.yearlyAmount)}/yr
+                      </div>
+                      <div className="text-xs font-medium text-slate-500">
+                        {pct.toFixed(1)}% of tracked salary
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <>
+              <div className="space-y-3">
+                {activeCategories.map((cat) => {
+                  const monthlyAmt = Number(cat.monthlyAmount) || 0;
+                  const viewAmount = Math.round(monthlyAmt * viewMultiplier);
+                  const pct =
+                    activeSalaryTakeHome > 0
+                      ? Math.round(
+                          ((viewAmount / activeSalaryTakeHome) * 100) * 10
+                        ) / 10
+                      : 0;
+
+                  return (
+                    <div
+                      key={cat.id}
+                      className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                    >
+                      <div className="flex items-center gap-3 min-w-[180px]">
+                        <span
+                          className="w-3.5 h-3.5 rounded-full shrink-0"
+                          style={{ backgroundColor: cat.color }}
+                        />
+                        <input
+                          type="text"
+                          value={cat.name}
+                          onChange={(e) =>
+                            handleCategoryNameChange(cat.id, e.target.value)
+                          }
+                          className="font-semibold text-slate-900 bg-transparent border-b border-transparent hover:border-slate-300 focus:border-blue-600 focus:outline-none py-0.5 w-full"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 flex-1 justify-end">
+                        <input
+                          type="range"
+                          min="0"
+                          max="100"
+                          step="1"
+                          disabled={Boolean(cat.locked)}
+                          value={Math.min(100, pct)}
+                          onChange={(e) =>
+                            handleCategoryPercentChange(cat.id, e.target.value)
+                          }
+                          className={`w-full sm:w-32 ${
+                            cat.locked ? 'opacity-40 cursor-not-allowed' : ''
+                          }`}
+                        />
+
+                        <EditableNumberInput
+                          prefix="$"
+                          step={isMonthly ? '25' : '250'}
+                          disabled={Boolean(cat.locked)}
+                          value={viewAmount}
+                          onChange={(val) =>
+                            handleCategoryAmountChange(cat.id, val)
+                          }
+                          className="w-32"
+                        />
+
+                        <EditableNumberInput
+                          suffix="%"
+                          step="1"
+                          disabled={Boolean(cat.locked)}
+                          value={pct}
+                          onChange={(val) =>
+                            handleCategoryPercentChange(cat.id, val)
+                          }
+                          className="w-24"
+                        />
+
+                        <button
+                          type="button"
+                          onClick={() => handleToggleCategoryLock(cat.id)}
+                          title={
+                            cat.locked ? 'Unlock category' : 'Lock category'
+                          }
+                          className={`p-2 rounded-lg transition cursor-pointer ${
+                            cat.locked
+                              ? 'bg-amber-100 text-amber-700 hover:bg-amber-200'
+                              : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/70'
+                          }`}
+                        >
+                          {cat.locked ? (
+                            <Lock className="w-4 h-4" />
+                          ) : (
+                            <Unlock className="w-4 h-4" />
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteCategory(cat.id)}
+                          className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <form
+                onSubmit={handleAddCategory}
+                className="pt-2 flex flex-wrap items-center gap-3"
+              >
+                <input
+                  type="text"
+                  placeholder="New category..."
+                  value={newCategoryName}
+                  onChange={(e) => setNewCategoryName(e.target.value)}
+                  className="flex-1 min-w-[180px] bg-white border border-slate-300 rounded-xl px-3.5 py-2 text-sm focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
+                />
+                <EditableNumberInput
+                  suffix="%"
+                  value={newCategoryPercent}
+                  onChange={(val) => setNewCategoryPercent(String(val))}
+                  className="w-24"
+                />
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold bg-blue-600 text-white hover:bg-blue-700 transition cursor-pointer"
                 >
-                  <div className="flex items-center gap-3 min-w-[180px]">
-                    <span
-                      className="w-3.5 h-3.5 rounded-full shrink-0"
-                      style={{ backgroundColor: cat.color }}
-                    />
-                    <input
-                      type="text"
-                      value={cat.name}
-                      onChange={(e) =>
-                        handleCategoryNameChange(cat.id, e.target.value)
-                      }
-                      className="font-semibold text-slate-900 bg-transparent border-b border-transparent hover:border-slate-300 focus:border-blue-600 focus:outline-none py-0.5 w-full"
-                    />
-                  </div>
-
-                  <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 flex-1 justify-end">
-                    <input
-                      type="range"
-                      min="0"
-                      max="100"
-                      step="1"
-                      disabled={Boolean(cat.locked)}
-                      value={Math.min(100, pct)}
-                      onChange={(e) =>
-                        handleCategoryPercentChange(cat.id, e.target.value)
-                      }
-                      className={`w-full sm:w-32 ${
-                        cat.locked ? 'opacity-40 cursor-not-allowed' : ''
-                      }`}
-                    />
-
-                    <EditableNumberInput
-                      prefix="$"
-                      step={isMonthly ? '25' : '250'}
-                      disabled={Boolean(cat.locked)}
-                      value={viewAmount}
-                      onChange={(val) => handleCategoryAmountChange(cat.id, val)}
-                      className="w-32"
-                    />
-
-                    <EditableNumberInput
-                      suffix="%"
-                      step="1"
-                      disabled={Boolean(cat.locked)}
-                      value={pct}
-                      onChange={(val) => handleCategoryPercentChange(cat.id, val)}
-                      className="w-24"
-                    />
-
-                    <button
-                      type="button"
-                      onClick={() => handleToggleCategoryLock(cat.id)}
-                      title={cat.locked ? 'Unlock category' : 'Lock category'}
-                      className={`p-2 rounded-lg transition cursor-pointer ${
-                        cat.locked
-                          ? 'bg-amber-100 text-amber-700 hover:bg-amber-200'
-                          : 'text-slate-400 hover:text-slate-700 hover:bg-slate-200/70'
-                      }`}
-                    >
-                      {cat.locked ? (
-                        <Lock className="w-4 h-4" />
-                      ) : (
-                        <Unlock className="w-4 h-4" />
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteCategory(cat.id)}
-                      className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          <form
-            onSubmit={handleAddCategory}
-            className="pt-2 flex flex-wrap items-center gap-3"
-          >
-            <input
-              type="text"
-              placeholder="New category..."
-              value={newCategoryName}
-              onChange={(e) => setNewCategoryName(e.target.value)}
-              className="flex-1 min-w-[180px] bg-white border border-slate-300 rounded-xl px-3.5 py-2 text-sm focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
-            />
-            <EditableNumberInput
-              suffix="%"
-              value={newCategoryPercent}
-              onChange={(val) => setNewCategoryPercent(String(val))}
-              className="w-24"
-            />
-            <button
-              type="submit"
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold bg-blue-600 text-white hover:bg-blue-700 transition cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              Add
-            </button>
-          </form>
+                  <Plus className="w-4 h-4" />
+                  Add
+                </button>
+              </form>
+            </>
+          )}
         </div>
         )}
 
@@ -2832,11 +3574,13 @@ export default function App() {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-bold text-slate-900">
-                  Yearly Total (Monthly + Bonus + Stock Combined)
+                  Yearly Total (Salary + Bonus + Stock Combined)
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Full-year summary combining Annualized Monthly Salary (×12),
-                  Annual Bonus, and Stock Options
+                  Summary combining Tracked Salary ({trackedMonths}{' '}
+                  {trackedMonths === 1 ? 'month' : 'months'} ·{' '}
+                  {getTrackedRangeLabel(currentPlan)}), Annual Bonus, and Stock
+                  Options
                 </p>
               </div>
 
@@ -2873,7 +3617,8 @@ export default function App() {
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 rounded-xl bg-slate-900 text-white">
               <div className="p-3 rounded-lg bg-slate-800/80">
                 <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                  1. Monthly Salary (×12)
+                  1. Tracked Salary (×{trackedMonths}{' '}
+                  {trackedMonths === 1 ? 'mo' : 'mos'})
                 </div>
                 <div className="text-lg font-bold text-white mt-0.5">
                   ${formatMoney(yearlyNetSalary)}/yr
@@ -3014,7 +3759,8 @@ export default function App() {
             {/* Combined Breakdown Table */}
             <div className="space-y-2.5">
               <div className="text-xs font-bold uppercase tracking-wider text-slate-400 px-1">
-                Combined Annual Breakdown (Monthly × 12 + Bonus + Stock)
+                Combined Annual Breakdown (Salary × {trackedMonths}{' '}
+                {trackedMonths === 1 ? 'mo' : 'mos'} + Bonus + Stock)
               </div>
 
               {combinedBreakdownItems.map((item) => {
@@ -3047,9 +3793,15 @@ export default function App() {
                         <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 mt-0.5">
                           {item.monthlyYearlyAmount > 0 && (
                             <span>
-                              Monthly (×12): $
+                              Salary ({trackedMonths}{' '}
+                              {trackedMonths === 1 ? 'mo' : 'mos'}): $
                               {formatMoney(item.monthlyYearlyAmount)}/yr ($
-                              {formatMoney(item.monthlyYearlyAmount / 12)}/mo)
+                              {formatMoney(
+                                trackedMonths > 0
+                                  ? item.monthlyYearlyAmount / trackedMonths
+                                  : 0
+                              )}
+                              /mo avg)
                             </span>
                           )}
                           {item.bonusYearlyAmount > 0 && (
