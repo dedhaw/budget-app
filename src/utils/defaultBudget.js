@@ -1,4 +1,5 @@
 import { calculateCompensationBreakdown } from './taxCalculator.js';
+import { createFullYearPeriod } from './periods.js';
 
 export const RECOMMENDED_DEFAULT_CATEGORIES = [
   {
@@ -87,14 +88,18 @@ export const DEFAULT_COMPENSATION = {
 
 export function buildRecommendedCategoriesForSalary(
   salary = DEFAULT_COMPENSATION.salary,
-  filingStatus = DEFAULT_COMPENSATION.filingStatus
+  filingStatus = DEFAULT_COMPENSATION.filingStatus,
+  trackedMonths = 12
 ) {
-  const breakdown = calculateCompensationBreakdown({
-    salary,
-    bonus: 0,
-    stockOptions: 0,
-    filingStatus,
-  });
+  const breakdown = calculateCompensationBreakdown(
+    {
+      salary,
+      bonus: 0,
+      stockOptions: 0,
+      filingStatus,
+    },
+    trackedMonths
+  );
   const monthlyTakeHome = breakdown.monthly.netSalaryTakeHome;
 
   return RECOMMENDED_DEFAULT_CATEGORIES.map((cat) => ({
@@ -108,9 +113,10 @@ export function buildRecommendedCategoriesForSalary(
 }
 
 export function buildRecommendedBonusCategories(
-  compensation = DEFAULT_COMPENSATION
+  compensation = DEFAULT_COMPENSATION,
+  trackedMonths = 12
 ) {
-  const breakdown = calculateCompensationBreakdown(compensation);
+  const breakdown = calculateCompensationBreakdown(compensation, trackedMonths);
   const netBonus = breakdown.yearly.netBonus;
 
   return RECOMMENDED_BONUS_CATEGORIES.map((cat) => ({
@@ -126,10 +132,15 @@ export function createDefaultYearPlan(year = 2026) {
   return {
     year: String(year),
     compensation: { ...DEFAULT_COMPENSATION },
-    categories: buildRecommendedCategoriesForSalary(
-      DEFAULT_COMPENSATION.salary,
-      DEFAULT_COMPENSATION.filingStatus
-    ),
+    periods: [
+      createFullYearPeriod(
+        buildRecommendedCategoriesForSalary(
+          DEFAULT_COMPENSATION.salary,
+          DEFAULT_COMPENSATION.filingStatus
+        ),
+        `period-${year}-1`
+      ),
+    ],
     bonusCategories: buildRecommendedBonusCategories(DEFAULT_COMPENSATION),
   };
 }

@@ -1,4 +1,17 @@
 import { calculateCompensationBreakdown } from './taxCalculator.js';
+import {
+  isSavedCategory as sharedIsSavedCategory,
+  getTrackedMonths,
+  getTrackedRangeLabel,
+  getYearlySalarySpent,
+  getYearlySalaryAllocated,
+  getYearlySalarySaved,
+  aggregatePlanCategories,
+  periodLength,
+  periodMonthlySpent,
+  formatPeriodRange,
+  sortPeriods,
+} from './periods.js';
 
 /**
  * Escapes a single CSV field following RFC 4180 rules.
@@ -26,23 +39,17 @@ function formatPct(value) {
   return `${num.toFixed(1)}%`;
 }
 
-const isSavedCategory = (c) => {
-  const name = (c.name || '').toLowerCase();
-  return (
-    c.id === 'investments' ||
-    c.id === 'savings' ||
-    c.id === 'bonus-investments' ||
-    c.id === 'bonus-savings' ||
-    name.includes('invest') ||
-    name.includes('saving')
-  );
-};
+const isSavedCategory = sharedIsSavedCategory;
 
 /**
  * Generates formatted CSV string for a single year plan.
  */
 export function generateYearPlanCsv(plan) {
-  const breakdown = calculateCompensationBreakdown(plan.compensation);
+  const trackedMonths = getTrackedMonths(plan);
+  const breakdown = calculateCompensationBreakdown(
+    plan.compensation,
+    trackedMonths
+  );
   const year = plan.year || 'Unknown';
   const status =
     plan.compensation?.filingStatus === 'married' ? 'Married' : 'Single';
@@ -54,19 +61,14 @@ export function generateYearPlanCsv(plan) {
   const isStockLiquidatable = breakdown.yearly.stockLiquidatable !== false;
   const yearlyNetTotal = breakdown.yearly.netTotalTakeHome;
 
-  const categories = plan.categories || [];
+  const periods = sortPeriods(plan.periods || []);
   const bonusCategories = plan.bonusCategories || [];
 
-  const totalMonthlySalarySpent = categories.reduce(
-    (sum, c) => sum + (Number(c.monthlyAmount) || 0),
-    0
-  );
-  const totalYearlySalarySpent = totalMonthlySalarySpent * 12;
-  const salaryLeftoverMonthly = Math.max(
+  const totalYearlySalarySpent = getYearlySalarySpent(plan);
+  const salaryLeftoverYearly = Math.max(
     0,
-    monthlyNetSalary - totalMonthlySalarySpent
+    yearlyNetSalary - getYearlySalaryAllocated(plan, monthlyNetSalary)
   );
-  const salaryLeftoverYearly = salaryLeftoverMonthly * 12;
 
   const totalBonusSpent = bonusCategories.reduce(
     (sum, c) => sum + (Number(c.yearlyAmount) || 0),
@@ -74,9 +76,9 @@ export function generateYearPlanCsv(plan) {
   );
   const bonusLeftover = Math.max(0, yearlyNetBonus - totalBonusSpent);
 
-  const yearlySalarySaved = categories
-    .filter(isSavedCategory)
-    .reduce((sum, c) => sum + (Number(c.monthlyAmount) || 0) * 12, 0);
+  const yearlySalarySaved = getYearlySalarySaved(plan);
+  // Monthly estimates are spread over the tracked months only
+  const monthDivisor = Math.max(1, trackedMonths);
 
   const yearlyBonusSaved = bonusCategories
     .filter(isSavedCategory)
@@ -95,6 +97,12 @@ export function generateYearPlanCsv(plan) {
   // Metadata
   lines.push([escapeCsv('BUDGET YEAR'), escapeCsv(year)].join(','));
   lines.push([escapeCsv('FILING STATUS'), escapeCsv(status)].join(','));
+  lines.push(
+    [
+      escapeCsv('TRACKED MONTHS'),
+      escapeCsv(`${trackedMonths} (${getTrackedRangeLabel(plan)})`),
+    ].join(',')
+  );
   lines.push(
     [
       escapeCsv('STOCK LIQUIDATABLE'),
@@ -139,7 +147,7 @@ export function generateYearPlanCsv(plan) {
   lines.push(
     [
       escapeCsv('Total Gross Compensation (Liquid)'),
-      formatNum(breakdown.yearly.grossTotal / 12),
+      formatNum(breakdown.yearly.grossTotal / monthDivisor),
       formatNum(breakdown.yearly.grossTotal),
     ].join(',')
   );
@@ -157,7 +165,7 @@ export function generateYearPlanCsv(plan) {
   lines.push(
     [
       escapeCsv('Federal Income Tax'),
-      formatNum(breakdown.yearly.taxes.federalIncomeTax / 12),
+      formatNum(breakdown.yearly.taxes.federalIncomeTax / monthDivisor),
       formatNum(breakdown.yearly.taxes.federalIncomeTax),
       escapeCsv('-'),
     ].join(',')
@@ -165,7 +173,7 @@ export function generateYearPlanCsv(plan) {
   lines.push(
     [
       escapeCsv('FICA Taxes (SS & Medicare)'),
-      formatNum(breakdown.yearly.taxes.totalFicaTax / 12),
+      formatNum(breakdown.yearly.taxes.totalFicaTax / monthDivisor),
       formatNum(breakdown.yearly.taxes.totalFicaTax),
       escapeCsv('-'),
     ].join(',')
@@ -173,7 +181,7 @@ export function generateYearPlanCsv(plan) {
   lines.push(
     [
       escapeCsv('Washington State Payroll Taxes (PFML & LTC)'),
-      formatNum(breakdown.yearly.taxes.totalWaTax / 12),
+      formatNum(breakdown.yearly.taxes.totalWaTax / monthDivisor),
       formatNum(breakdown.yearly.taxes.totalWaTax),
       escapeCsv('-'),
     ].join(',')
@@ -181,7 +189,7 @@ export function generateYearPlanCsv(plan) {
   lines.push(
     [
       escapeCsv('Total Estimated Taxes'),
-      formatNum(breakdown.yearly.taxes.totalTax / 12),
+      formatNum(breakdown.yearly.taxes.totalTax / monthDivisor),
       formatNum(breakdown.yearly.taxes.totalTax),
       formatPct(breakdown.yearly.taxes.effectiveTaxRate),
     ].join(',')
@@ -220,58 +228,107 @@ export function generateYearPlanCsv(plan) {
   lines.push(
     [
       escapeCsv('Total Net Take-Home Compensation'),
-      formatNum(yearlyNetTotal / 12),
+      formatNum(yearlyNetTotal / monthDivisor),
       formatNum(yearlyNetTotal),
     ].join(',')
   );
   lines.push('');
 
-  // Monthly Salary Budget Categories
-  lines.push(
-    [
-      escapeCsv('MONTHLY SALARY BUDGET CATEGORY'),
-      escapeCsv('MONTHLY AMOUNT ($)'),
-      escapeCsv('ANNUAL AMOUNT ($)'),
-      escapeCsv('% OF MONTHLY NET SALARY'),
-      escapeCsv('LOCKED'),
-    ].join(',')
-  );
-  categories.forEach((c) => {
-    const monthlyAmt = Number(c.monthlyAmount) || 0;
-    const yearlyAmt = monthlyAmt * 12;
-    const pct = monthlyNetSalary > 0 ? (monthlyAmt / monthlyNetSalary) * 100 : 0;
+  // Salary Budget Categories, one section per period
+  periods.forEach((period) => {
+    const months = periodLength(period);
+    const periodMonthly = periodMonthlySpent(period);
+    const periodLeftoverMonthly = Math.max(0, monthlyNetSalary - periodMonthly);
+
     lines.push(
       [
-        escapeCsv(c.name || 'Unnamed'),
-        formatNum(monthlyAmt),
-        formatNum(yearlyAmt),
-        formatPct(pct),
-        escapeCsv(c.locked ? 'Yes' : 'No'),
+        escapeCsv(
+          `SALARY BUDGET PERIOD: ${period.name || 'Unnamed'} (${formatPeriodRange(
+            period
+          )}, ${months} ${months === 1 ? 'month' : 'months'})`
+        ),
+        escapeCsv('MONTHLY AMOUNT ($)'),
+        escapeCsv('PERIOD TOTAL ($)'),
+        escapeCsv('% OF MONTHLY NET SALARY'),
+        escapeCsv('LOCKED'),
+      ].join(',')
+    );
+    (period.categories || []).forEach((c) => {
+      const monthlyAmt = Number(c.monthlyAmount) || 0;
+      const pct =
+        monthlyNetSalary > 0 ? (monthlyAmt / monthlyNetSalary) * 100 : 0;
+      lines.push(
+        [
+          escapeCsv(c.name || 'Unnamed'),
+          formatNum(monthlyAmt),
+          formatNum(monthlyAmt * months),
+          formatPct(pct),
+          escapeCsv(c.locked ? 'Yes' : 'No'),
+        ].join(',')
+      );
+    });
+    lines.push(
+      [
+        escapeCsv('Total Salary Budget Allocated'),
+        formatNum(periodMonthly),
+        formatNum(periodMonthly * months),
+        formatPct(
+          monthlyNetSalary > 0 ? (periodMonthly / monthlyNetSalary) * 100 : 0
+        ),
+        escapeCsv('-'),
+      ].join(',')
+    );
+    lines.push(
+      [
+        escapeCsv('Unallocated Salary Leftover'),
+        formatNum(periodLeftoverMonthly),
+        formatNum(periodLeftoverMonthly * months),
+        formatPct(
+          monthlyNetSalary > 0
+            ? (periodLeftoverMonthly / monthlyNetSalary) * 100
+            : 0
+        ),
+        escapeCsv('-'),
+      ].join(',')
+    );
+    lines.push('');
+  });
+
+  // Yearly Salary Budget (aggregated across periods)
+  lines.push(
+    [
+      escapeCsv('YEARLY SALARY BUDGET CATEGORY (ALL PERIODS)'),
+      escapeCsv('ANNUAL AMOUNT ($)'),
+      escapeCsv('% OF ANNUAL NET SALARY'),
+    ].join(',')
+  );
+  aggregatePlanCategories(plan).forEach((item) => {
+    lines.push(
+      [
+        escapeCsv(item.name || 'Unnamed'),
+        formatNum(item.yearlyAmount),
+        formatPct(
+          yearlyNetSalary > 0 ? (item.yearlyAmount / yearlyNetSalary) * 100 : 0
+        ),
       ].join(',')
     );
   });
   lines.push(
     [
       escapeCsv('Total Salary Budget Allocated'),
-      formatNum(totalMonthlySalarySpent),
       formatNum(totalYearlySalarySpent),
       formatPct(
-        monthlyNetSalary > 0
-          ? (totalMonthlySalarySpent / monthlyNetSalary) * 100
-          : 0
+        yearlyNetSalary > 0 ? (totalYearlySalarySpent / yearlyNetSalary) * 100 : 0
       ),
-      escapeCsv('-'),
     ].join(',')
   );
   lines.push(
     [
       escapeCsv('Unallocated Salary Leftover'),
-      formatNum(salaryLeftoverMonthly),
       formatNum(salaryLeftoverYearly),
       formatPct(
-        monthlyNetSalary > 0 ? (salaryLeftoverMonthly / monthlyNetSalary) * 100 : 0
+        yearlyNetSalary > 0 ? (salaryLeftoverYearly / yearlyNetSalary) * 100 : 0
       ),
-      escapeCsv('-'),
     ].join(',')
   );
   lines.push('');
@@ -391,6 +448,7 @@ export function generateAllYearsCsv(plans) {
   lines.push(
     [
       escapeCsv('Year'),
+      escapeCsv('Tracked Months'),
       escapeCsv('Filing Status'),
       escapeCsv('Stock Liquidatable'),
       escapeCsv('Gross Total ($)'),
@@ -412,30 +470,27 @@ export function generateAllYearsCsv(plans) {
   );
 
   planList.forEach((plan) => {
-    const breakdown = calculateCompensationBreakdown(plan.compensation);
+    const trackedMonths = getTrackedMonths(plan);
+    const breakdown = calculateCompensationBreakdown(
+      plan.compensation,
+      trackedMonths
+    );
     const yearlyNetSalary = breakdown.yearly.netSalary;
     const yearlyNetBonus = breakdown.yearly.netBonus;
     const yearlyNetStock = breakdown.yearly.netStock;
     const isStockLiquidatable = breakdown.yearly.stockLiquidatable !== false;
     const yearlyNetTotal = breakdown.yearly.netTotalTakeHome;
 
-    const categories = plan.categories || [];
     const bonusCategories = plan.bonusCategories || [];
 
-    const totalSalaryBudgetedYearly =
-      categories.reduce(
-        (sum, c) => sum + (Number(c.monthlyAmount) || 0),
-        0
-      ) * 12;
+    const totalSalaryBudgetedYearly = getYearlySalarySpent(plan);
 
     const totalBonusBudgeted = bonusCategories.reduce(
       (sum, c) => sum + (Number(c.yearlyAmount) || 0),
       0
     );
 
-    const yearlySalarySaved = categories
-      .filter(isSavedCategory)
-      .reduce((sum, c) => sum + (Number(c.monthlyAmount) || 0) * 12, 0);
+    const yearlySalarySaved = getYearlySalarySaved(plan);
 
     const yearlyBonusSaved = bonusCategories
       .filter(isSavedCategory)
@@ -443,7 +498,8 @@ export function generateAllYearsCsv(plans) {
 
     const salaryLeftoverYearly = Math.max(
       0,
-      yearlyNetSalary - totalSalaryBudgetedYearly
+      yearlyNetSalary -
+        getYearlySalaryAllocated(plan, breakdown.monthly.netSalaryTakeHome)
     );
     const bonusLeftover = Math.max(0, yearlyNetBonus - totalBonusBudgeted);
 
@@ -458,6 +514,7 @@ export function generateAllYearsCsv(plans) {
     lines.push(
       [
         escapeCsv(plan.year || 'Unknown'),
+        escapeCsv(`${trackedMonths} (${getTrackedRangeLabel(plan)})`),
         escapeCsv(
           plan.compensation?.filingStatus === 'married' ? 'Married' : 'Single'
         ),
@@ -496,27 +553,34 @@ export function generateAllYearsCsv(plans) {
   );
 
   planList.forEach((plan) => {
-    const breakdown = calculateCompensationBreakdown(plan.compensation);
+    const breakdown = calculateCompensationBreakdown(
+      plan.compensation,
+      getTrackedMonths(plan)
+    );
     const monthlyNetSalary = breakdown.monthly.netSalaryTakeHome;
     const yearlyNetBonus = breakdown.yearly.netBonus;
     const yr = plan.year || 'Unknown';
 
-    (plan.categories || []).forEach((c) => {
-      const monthlyAmt = Number(c.monthlyAmount) || 0;
-      const yearlyAmt = monthlyAmt * 12;
-      const pct =
-        monthlyNetSalary > 0 ? (monthlyAmt / monthlyNetSalary) * 100 : 0;
-      lines.push(
-        [
-          escapeCsv(yr),
-          escapeCsv('Salary Living Expenses & Savings'),
-          escapeCsv(c.name || 'Unnamed'),
-          formatNum(monthlyAmt),
-          formatNum(yearlyAmt),
-          formatPct(pct),
-          escapeCsv(c.locked ? 'Yes' : 'No'),
-        ].join(',')
-      );
+    sortPeriods(plan.periods || []).forEach((period) => {
+      const months = periodLength(period);
+      (period.categories || []).forEach((c) => {
+        const monthlyAmt = Number(c.monthlyAmount) || 0;
+        const pct =
+          monthlyNetSalary > 0 ? (monthlyAmt / monthlyNetSalary) * 100 : 0;
+        lines.push(
+          [
+            escapeCsv(yr),
+            escapeCsv(
+              `Salary: ${period.name || 'Unnamed'} (${formatPeriodRange(period)})`
+            ),
+            escapeCsv(c.name || 'Unnamed'),
+            formatNum(monthlyAmt),
+            formatNum(monthlyAmt * months),
+            formatPct(pct),
+            escapeCsv(c.locked ? 'Yes' : 'No'),
+          ].join(',')
+        );
+      });
     });
 
     (plan.bonusCategories || []).forEach((c) => {
