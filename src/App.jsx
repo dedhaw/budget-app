@@ -745,10 +745,9 @@ export default function App() {
     0,
     yearlyNetSalary - yearlySalaryAllocated
   );
-  const activeSpent = Math.min(
-    activeSalaryTakeHome,
-    isMonthly ? totalMonthlySpent : totalYearlySalarySpent
-  );
+  const activeSpent = isMonthly
+    ? Math.min(monthlyNetSalary, totalMonthlySpent)
+    : yearlySalaryAllocated;
   const activeLeftover = Math.max(0, activeSalaryTakeHome - activeSpent);
   const activeSpentPercent =
     activeSalaryTakeHome > 0
@@ -854,9 +853,9 @@ export default function App() {
     }));
   };
 
-  // Re-normalizes periods and scales down any period's monthly categories or
-  // the year's bonus categories if they exceed the updated net caps.
-  const clampPlanToIncome = (draftPlan) => {
+  // Re-normalizes periods and updates per-period category caps and the year's
+  // combined bonus allocations whenever period compensation or month ranges change.
+  const clampPlanToIncome = (draftPlan, prevPlan = null) => {
     const normalizedPeriods = normalizePeriods(
       draftPlan.periods || [],
       draftPlan.compensation
@@ -865,36 +864,110 @@ export default function App() {
       ...draftPlan,
       periods: normalizedPeriods,
     });
+    const prevTax = prevPlan ? calculateYearPlanBreakdown(prevPlan) : null;
 
     const clampedPeriods = normalizedPeriods.map((period) => {
       const cap =
         nextTax.byPeriodId[period.id]?.monthlyNetSalary ??
         nextTax.monthly.netSalaryTakeHome;
+      const prevCap = prevTax?.byPeriodId?.[period.id]?.monthlyNetSalary ?? null;
+      const cats = period.categories || [];
       const curSum = periodMonthlySpent(period);
+
+      // If this period previously had $0 salary and just gained salary, populate defaults
+      if (
+        curSum === 0 &&
+        cap > 0 &&
+        prevCap === 0 &&
+        cats.some((c) => Number(c.recommendedPercent) > 0)
+      ) {
+        return {
+          ...period,
+          categories: cats.map((c) => ({
+            ...c,
+            monthlyAmount: Math.round(
+              (cap * (Number(c.recommendedPercent) || 0)) / 100
+            ),
+          })),
+        };
+      }
+
       if (!(curSum > cap && curSum > 0)) return period;
       return {
         ...period,
-        categories: (period.categories || []).map((c) => ({
+        categories: cats.map((c) => ({
           ...c,
           monthlyAmount: ((Number(c.monthlyAmount) || 0) * cap) / curSum,
         })),
       };
     });
 
+    // Recalculate Yearly Bonus Split proportionally from the total bonus across all periods
     const nextBonusCap = nextTax.yearly.netBonus;
+    const prevBonusCap = prevTax ? prevTax.yearly.netBonus : nextBonusCap;
     const curBonusList = draftPlan.bonusCategories || [];
     const curBonusSum = curBonusList.reduce(
       (s, c) => s + (Number(c.yearlyAmount) || 0),
       0
     );
-    const nextBonusCategories =
-      curBonusSum > nextBonusCap && curBonusSum > 0
-        ? curBonusList.map((c) => ({
+
+    let nextBonusCategories = curBonusList;
+    if (nextBonusCap <= 0) {
+      nextBonusCategories = curBonusList.map((c) => ({
+        ...c,
+        yearlyAmount: 0,
+      }));
+    } else if (
+      curBonusSum === 0 &&
+      curBonusList.some((c) => Number(c.recommendedPercent) > 0)
+    ) {
+      nextBonusCategories = curBonusList.map((c) => ({
+        ...c,
+        yearlyAmount: Math.round(
+          (nextBonusCap * (Number(c.recommendedPercent) || 0)) / 100
+        ),
+      }));
+    } else if (prevBonusCap > 0 && Math.abs(nextBonusCap - prevBonusCap) > 0.01) {
+      const lockedSum = curBonusList
+        .filter((c) => c.locked)
+        .reduce((s, c) => s + (Number(c.yearlyAmount) || 0), 0);
+      const scaled = curBonusList.map((c) => {
+        if (c.locked) {
+          return {
             ...c,
             yearlyAmount:
-              ((Number(c.yearlyAmount) || 0) * nextBonusCap) / curBonusSum,
-          }))
-        : curBonusList;
+              lockedSum > nextBonusCap && lockedSum > 0
+                ? Math.round(
+                    ((Number(c.yearlyAmount) || 0) * nextBonusCap) / lockedSum
+                  )
+                : Number(c.yearlyAmount) || 0,
+          };
+        }
+        const pct = (Number(c.yearlyAmount) || 0) / prevBonusCap;
+        return {
+          ...c,
+          yearlyAmount: Math.round(nextBonusCap * pct),
+        };
+      });
+      const scaledSum = scaled.reduce(
+        (s, c) => s + (Number(c.yearlyAmount) || 0),
+        0
+      );
+      nextBonusCategories =
+        scaledSum > nextBonusCap && scaledSum > 0
+          ? scaled.map((c) => ({
+              ...c,
+              yearlyAmount:
+                ((Number(c.yearlyAmount) || 0) * nextBonusCap) / scaledSum,
+            }))
+          : scaled;
+    } else if (curBonusSum > nextBonusCap && curBonusSum > 0) {
+      nextBonusCategories = curBonusList.map((c) => ({
+        ...c,
+        yearlyAmount:
+          ((Number(c.yearlyAmount) || 0) * nextBonusCap) / curBonusSum,
+      }));
+    }
 
     return {
       ...draftPlan,
@@ -916,13 +989,16 @@ export default function App() {
 
     updateCurrentPlan((plan) => {
       if (field === 'filingStatus') {
-        return clampPlanToIncome({
-          ...plan,
-          compensation: {
-            ...plan.compensation,
-            filingStatus: safeValue,
+        return clampPlanToIncome(
+          {
+            ...plan,
+            compensation: {
+              ...plan.compensation,
+              filingStatus: safeValue,
+            },
           },
-        });
+          plan
+        );
       }
 
       const nextPeriods = (plan.periods || []).map((period) => {
@@ -949,11 +1025,14 @@ export default function App() {
             }
           : plan.compensation;
 
-      return clampPlanToIncome({
-        ...plan,
-        compensation: nextPlanComp,
-        periods: nextPeriods,
-      });
+      return clampPlanToIncome(
+        {
+          ...plan,
+          compensation: nextPlanComp,
+          periods: nextPeriods,
+        },
+        plan
+      );
     });
   };
 
@@ -962,23 +1041,26 @@ export default function App() {
     const nextVal = !isStockLiquidatable;
     setLastEditedPlanId(currentPlan.id);
     updateCurrentPlan((plan) =>
-      clampPlanToIncome({
-        ...plan,
-        compensation: {
-          ...plan.compensation,
-          stockLiquidatable: nextVal,
-        },
-        periods: (plan.periods || []).map((period) => ({
-          ...period,
+      clampPlanToIncome(
+        {
+          ...plan,
           compensation: {
-            ...normalizePeriodCompensation(
-              period.compensation,
-              plan.compensation
-            ),
+            ...plan.compensation,
             stockLiquidatable: nextVal,
           },
-        })),
-      })
+          periods: (plan.periods || []).map((period) => ({
+            ...period,
+            compensation: {
+              ...normalizePeriodCompensation(
+                period.compensation,
+                plan.compensation
+              ),
+              stockLiquidatable: nextVal,
+            },
+          })),
+        },
+        plan
+      )
     );
   };
 
@@ -1178,7 +1260,7 @@ export default function App() {
         );
         return { ...p, endMonth };
       });
-      return clampPlanToIncome({ ...plan, periods: nextPeriods });
+      return clampPlanToIncome({ ...plan, periods: nextPeriods }, plan);
     });
   };
 
@@ -1209,7 +1291,7 @@ export default function App() {
         newId,
         nextName
       );
-      return clampPlanToIncome({ ...plan, periods: split });
+      return clampPlanToIncome({ ...plan, periods: split }, plan);
     });
     setActivePeriodId(newId);
     setSplitAtMonth(null);
@@ -1240,7 +1322,7 @@ export default function App() {
           categories: templateCats,
         }),
       ];
-      return clampPlanToIncome({ ...plan, periods: added });
+      return clampPlanToIncome({ ...plan, periods: added }, plan);
     });
     setActivePeriodId(newId);
     setActiveTab('monthly');
@@ -1258,10 +1340,13 @@ export default function App() {
     if (currentPeriods.length <= 1) return;
     const remaining = currentPeriods.filter((p) => p.id !== periodId);
     updateCurrentPlan((plan) =>
-      clampPlanToIncome({
-        ...plan,
-        periods: (plan.periods || []).filter((p) => p.id !== periodId),
-      })
+      clampPlanToIncome(
+        {
+          ...plan,
+          periods: (plan.periods || []).filter((p) => p.id !== periodId),
+        },
+        plan
+      )
     );
     if (currentPeriod.id === periodId && remaining[0]) {
       setActivePeriodId(remaining[0].id);
@@ -2744,87 +2829,191 @@ export default function App() {
             </div>
           )}
 
-          {/* Take-Home Strip */}
+          {/* Take-Home Strip (Period-focused in Monthly View; Sum of All Periods in Yearly View) */}
           <div className="bg-slate-900 text-white rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
-            <div className="flex flex-wrap items-center gap-6">
-              <div>
-                <div className="text-xs text-slate-400">
-                  {hasMultiplePeriods
-                    ? `Monthly Salary (${currentPeriod.name || 'Period'})`
-                    : 'Monthly Salary'}
-                </div>
-                <div className="text-xl font-bold text-white">
-                  ${formatMoney(monthlyNetSalary)}/mo
-                </div>
-                {hasMultiplePeriods && (
-                  <div className="text-[11px] text-slate-400">
-                    ${formatMoney(yearlyNetSalary)}/yr across {trackedMonths} mo
+            {!isMonthly ? (
+              <div className="flex flex-wrap items-center gap-6">
+                <div>
+                  <div className="text-xs text-slate-400">
+                    Yearly Net Salary ({trackedMonths}{' '}
+                    {trackedMonths === 1 ? 'mo' : 'mos'})
                   </div>
-                )}
-              </div>
-
-              <div className="h-8 w-px bg-slate-700 hidden sm:block" />
-
-              <div>
-                <div className="text-xs text-slate-400">Net Bonus</div>
-                <div className="text-xl font-bold text-amber-400">
-                  ${formatMoney(yearlyNetBonus)}/yr
-                </div>
-                {hasMultiplePeriods && (
-                  <div className="text-[11px] text-slate-400">
-                    This period: ${formatMoney(activePeriodTax?.netBonus || 0)}
+                  <div className="text-xl font-bold text-white">
+                    ${formatMoney(yearlyNetSalary)}/yr
                   </div>
-                )}
-              </div>
-
-              <div className="h-8 w-px bg-slate-700 hidden sm:block" />
-
-              <div>
-                <div className="text-xs text-slate-400">
-                  {hasLiquidatableStock || isStockLiquidatable
-                    ? 'Net Stock (Liquidatable)'
-                    : 'Stock (Current Price)'}
+                  <div className="text-[11px] text-slate-400">
+                    ~${formatMoney(avgMonthlyNetSalary)}/mo avg • $
+                    {formatMoney(taxBreakdown.yearly.grossSalary)} gross
+                  </div>
                 </div>
-                {hasLiquidatableStock || isStockLiquidatable ? (
-                  <div>
-                    <div className="text-xl font-bold text-indigo-400">
-                      ${formatMoney(yearlyNetStock)}/yr
-                    </div>
-                    {hasMultiplePeriods && (
+
+                <div className="h-8 w-px bg-slate-700 hidden sm:block" />
+
+                <div>
+                  <div className="text-xs text-slate-400">
+                    Yearly Net Bonus{hasMultiplePeriods ? ' (All Periods)' : ''}
+                  </div>
+                  <div className="text-xl font-bold text-amber-400">
+                    ${formatMoney(yearlyNetBonus)}/yr
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    ${formatMoney(taxBreakdown.yearly.grossBonus)} gross bonus
+                  </div>
+                </div>
+
+                <div className="h-8 w-px bg-slate-700 hidden sm:block" />
+
+                <div>
+                  <div className="text-xs text-slate-400">
+                    {hasLiquidatableStock || isStockLiquidatable
+                      ? `Yearly Net Stock${hasMultiplePeriods ? ' (All Periods)' : ''}`
+                      : 'Stock (Current Price)'}
+                  </div>
+                  {hasLiquidatableStock || isStockLiquidatable ? (
+                    <div>
+                      <div className="text-xl font-bold text-indigo-400">
+                        ${formatMoney(yearlyNetStock)}/yr
+                      </div>
                       <div className="text-[11px] text-slate-400">
-                        This period: $
-                        {formatMoney(activePeriodTax?.netStock || 0)}
+                        ${formatMoney(taxBreakdown.yearly.grossLiquidStock)}{' '}
+                        gross
                         {hasUnliquidatedStock
                           ? ` • +$${formatMoney(unliquidatedStockGross)} unliq.`
                           : ''}
                       </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-baseline gap-1.5">
+                      <span className="text-xl font-bold text-slate-400">
+                        ${formatMoney(unliquidatedStockGross)}
+                      </span>
+                      <span className="text-[11px] font-semibold text-amber-400/90">
+                        (Unliquidated • Excluded)
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="h-8 w-px bg-slate-700 hidden sm:block" />
+
+                <div>
+                  <div className="text-xs text-slate-400">
+                    Total Yearly Take-Home ({trackedMonths}{' '}
+                    {trackedMonths === 1 ? 'mo' : 'mos'})
+                  </div>
+                  <div className="text-xl font-bold text-emerald-400">
+                    ${formatMoney(yearlyNetTotal)}/yr
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-6">
+                <div>
+                  <div className="text-xs text-slate-400">
+                    {hasMultiplePeriods
+                      ? `Monthly Salary (${currentPeriod.name || 'Period'})`
+                      : 'Monthly Salary'}
+                  </div>
+                  <div className="text-xl font-bold text-white">
+                    ${formatMoney(monthlyNetSalary)}/mo
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    ${formatMoney(activePeriodTax?.netSalary || 0)} net over{' '}
+                    {activePeriodMonths}{' '}
+                    {activePeriodMonths === 1 ? 'mo' : 'mos'}
+                  </div>
+                </div>
+
+                <div className="h-8 w-px bg-slate-700 hidden sm:block" />
+
+                <div>
+                  <div className="text-xs text-slate-400">
+                    {hasMultiplePeriods ? 'Period Net Bonus' : 'Net Bonus'}
+                  </div>
+                  <div className="text-xl font-bold text-amber-400">
+                    $
+                    {formatMoney(
+                      hasMultiplePeriods
+                        ? activePeriodTax?.netBonus || 0
+                        : yearlyNetBonus
                     )}
+                    {hasMultiplePeriods ? '' : '/yr'}
                   </div>
-                ) : (
-                  <div className="flex items-baseline gap-1.5">
-                    <span className="text-xl font-bold text-slate-400">
-                      ${formatMoney(unliquidatedStockGross)}
-                    </span>
-                    <span className="text-[11px] font-semibold text-amber-400/90">
-                      (Unliquidated • Excluded)
-                    </span>
+                  {hasMultiplePeriods && (
+                    <div className="text-[11px] text-slate-400">
+                      Year total: ${formatMoney(yearlyNetBonus)}/yr
+                    </div>
+                  )}
+                </div>
+
+                <div className="h-8 w-px bg-slate-700 hidden sm:block" />
+
+                <div>
+                  <div className="text-xs text-slate-400">
+                    {isPeriodStockLiquidatable
+                      ? hasMultiplePeriods
+                        ? 'Period Net Stock'
+                        : 'Net Stock (Liquidatable)'
+                      : 'Stock (Current Price)'}
                   </div>
-                )}
-              </div>
-
-              <div className="h-8 w-px bg-slate-700 hidden sm:block" />
-
-              <div>
-                <div className="text-xs text-slate-400">
-                  {trackedMonths < 12
-                    ? `Total Take-Home (${trackedMonths} mo)`
-                    : 'Total Yearly Take-Home'}
+                  {isPeriodStockLiquidatable ? (
+                    <div>
+                      <div className="text-xl font-bold text-indigo-400">
+                        $
+                        {formatMoney(
+                          hasMultiplePeriods
+                            ? activePeriodTax?.netStock || 0
+                            : yearlyNetStock
+                        )}
+                        {hasMultiplePeriods ? '' : '/yr'}
+                      </div>
+                      {hasMultiplePeriods && (
+                        <div className="text-[11px] text-slate-400">
+                          Year total: ${formatMoney(yearlyNetStock)}/yr
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex items-baseline gap-1.5">
+                      <span className="text-xl font-bold text-slate-400">
+                        ${formatMoney(activePeriodTax?.grossStock || 0)}
+                      </span>
+                      <span className="text-[11px] font-semibold text-amber-400/90">
+                        (Unliquidated • Excluded)
+                      </span>
+                    </div>
+                  )}
                 </div>
-                <div className="text-xl font-bold text-emerald-400">
-                  ${formatMoney(yearlyNetTotal)}/yr
+
+                <div className="h-8 w-px bg-slate-700 hidden sm:block" />
+
+                <div>
+                  <div className="text-xs text-slate-400">
+                    {hasMultiplePeriods
+                      ? `Period Take-Home (${activePeriodMonths} ${
+                          activePeriodMonths === 1 ? 'mo' : 'mos'
+                        })`
+                      : trackedMonths < 12
+                        ? `Total Take-Home (${trackedMonths} mo)`
+                        : 'Total Yearly Take-Home'}
+                  </div>
+                  <div className="text-xl font-bold text-emerald-400">
+                    $
+                    {formatMoney(
+                      hasMultiplePeriods
+                        ? activePeriodTax?.netTotalTakeHome || 0
+                        : yearlyNetTotal
+                    )}
+                    {hasMultiplePeriods ? '' : '/yr'}
+                  </div>
+                  {hasMultiplePeriods && (
+                    <div className="text-[11px] text-slate-400">
+                      Year total: ${formatMoney(yearlyNetTotal)}/yr
+                    </div>
+                  )}
                 </div>
               </div>
-            </div>
+            )}
 
             <button
               type="button"
@@ -3465,7 +3654,8 @@ export default function App() {
                             className="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-[11px] font-medium text-slate-700 hover:border-blue-400 hover:text-blue-700 transition cursor-pointer"
                           >
                             {bp.periodName} ({bp.range}): $
-                            {formatMoney(bp.monthlyAmount)}/mo × {bp.months}
+                            {formatMoney(bp.monthlyAmount)}/mo × {bp.months} = $
+                            {formatMoney(bp.monthlyAmount * bp.months)}
                           </button>
                         ))}
                       </div>
