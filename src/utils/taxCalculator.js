@@ -98,12 +98,16 @@ export function calculateCompensationBreakdown({
   salary = 0,
   bonus = 0,
   stockOptions = 0,
+  stockLiquidatable = true,
   filingStatus = 'single',
-}) {
+} = {}) {
   const cleanSalary = Math.max(0, Number(salary) || 0);
   const cleanBonus = Math.max(0, Number(bonus) || 0);
   const cleanStock = Math.max(0, Number(stockOptions) || 0);
-  const totalGrossYearly = cleanSalary + cleanBonus + cleanStock;
+  const isStockLiquidatable = stockLiquidatable !== false;
+  const effectiveLiquidStock = isStockLiquidatable ? cleanStock : 0;
+  const totalGrossYearly = cleanSalary + cleanBonus + effectiveLiquidStock;
+  const totalGrossWithAllStock = cleanSalary + cleanBonus + cleanStock;
 
   // 1. Base Salary Only (used for Monthly View take-home pay)
   const salaryOnlyTaxes = computeTaxesForGross(cleanSalary, filingStatus);
@@ -117,23 +121,31 @@ export function calculateCompensationBreakdown({
     filingStatus
   );
 
-  // 3. Full Yearly Compensation (Salary + Bonus + Stock Options)
+  // 3. Full Yearly Compensation (Salary + Bonus + Liquidatable Stock)
   const yearlyTotalTaxes = computeTaxesForGross(totalGrossYearly, filingStatus);
+
+  // 4. Hypothetical taxes if all stock were liquidatable (for reference)
+  const allStockTaxes = computeTaxesForGross(
+    totalGrossWithAllStock,
+    filingStatus
+  );
 
   const bonusNetYearly = Math.max(
     0,
     salaryPlusBonusTaxes.netPay - salaryOnlyTaxes.netPay
   );
-  const stockNetYearly = Math.max(
+  const potentialStockNetYearly = Math.max(
     0,
-    yearlyTotalTaxes.netPay - salaryPlusBonusTaxes.netPay
+    allStockTaxes.netPay - salaryPlusBonusTaxes.netPay
   );
+  const stockNetYearly = isStockLiquidatable ? potentialStockNetYearly : 0;
 
   return {
     inputs: {
       salary: cleanSalary,
       bonus: cleanBonus,
       stockOptions: cleanStock,
+      stockLiquidatable: isStockLiquidatable,
       filingStatus,
     },
     monthly: {
@@ -147,9 +159,13 @@ export function calculateCompensationBreakdown({
     },
     yearly: {
       grossTotal: totalGrossYearly,
+      grossTotalWithUnliquidatedStock: totalGrossWithAllStock,
       grossSalary: cleanSalary,
       grossBonus: cleanBonus,
       grossStock: cleanStock,
+      stockLiquidatable: isStockLiquidatable,
+      unliquidatedStockCurrentPrice: isStockLiquidatable ? 0 : cleanStock,
+      potentialNetStock: potentialStockNetYearly,
       netTotalTakeHome: yearlyTotalTaxes.netPay,
       netSalary: salaryOnlyTaxes.netPay,
       netBonus: bonusNetYearly,

@@ -9,6 +9,11 @@ import {
   ChevronUp,
   Lock,
   Unlock,
+  Download,
+  FileSpreadsheet,
+  HardDrive,
+  Copy,
+  Check,
 } from 'lucide-react';
 import { calculateCompensationBreakdown } from './utils/taxCalculator.js';
 import {
@@ -17,6 +22,11 @@ import {
   buildRecommendedBonusCategories,
   createDefaultYearPlan,
 } from './utils/defaultBudget.js';
+import {
+  generateYearPlanCsv,
+  generateAllYearsCsv,
+  downloadCsv,
+} from './utils/csvExport.js';
 
 const STORAGE_KEY = 'wa_budget_yearly_plans_v1';
 
@@ -273,86 +283,102 @@ function BudgetPieChart({ items, totalBase }) {
   );
 }
 
+function migratePlans(parsed) {
+  if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+    const migrated = {};
+    for (const key of Object.keys(parsed)) {
+      const plan = parsed[key];
+      if (plan && Array.isArray(plan.categories)) {
+        const id = plan.id || `plan-${key}`;
+        const yr = plan.year || key;
+        const breakdown = calculateCompensationBreakdown(plan.compensation);
+        const monthlyNet = breakdown.monthly.netSalaryTakeHome;
+
+        plan.categories = plan.categories.filter(
+          (c) => c.id !== 'transportation-car'
+        );
+
+        const hasTransport = plan.categories.some(
+          (c) =>
+            c.id === 'transportation' ||
+            c.name.toLowerCase() === 'transportation'
+        );
+        const hasCarPayments = plan.categories.some(
+          (c) =>
+            c.id === 'car-payments' ||
+            c.name.toLowerCase() === 'car payments'
+        );
+
+        if (!hasTransport) {
+          plan.categories.splice(2, 0, {
+            id: 'transportation',
+            name: 'Transportation',
+            recommendedPercent: 5,
+            color: '#06b6d4',
+            isDefault: true,
+            monthlyAmount: Math.round((monthlyNet * 5) / 100),
+          });
+        }
+
+        if (!hasCarPayments) {
+          plan.categories.splice(3, 0, {
+            id: 'car-payments',
+            name: 'Car Payments',
+            recommendedPercent: 8,
+            color: '#f97316',
+            isDefault: true,
+            monthlyAmount: Math.round((monthlyNet * 8) / 100),
+          });
+        }
+
+        if (
+          !Array.isArray(plan.bonusCategories) ||
+          plan.bonusCategories.length === 0
+        ) {
+          plan.bonusCategories = buildRecommendedBonusCategories(
+            plan.compensation
+          );
+        }
+
+        migrated[id] = {
+          ...plan,
+          id,
+          year: String(yr),
+          compensation: {
+            ...plan.compensation,
+            stockLiquidatable: plan.compensation?.stockLiquidatable !== false,
+          },
+          updatedAt: plan.updatedAt || Date.now(),
+        };
+      }
+    }
+    if (Object.keys(migrated).length > 0) {
+      return migrated;
+    }
+  }
+  return null;
+}
+
 export default function App() {
   const [plans, setPlansRaw] = useState(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
-          const migrated = {};
-          for (const key of Object.keys(parsed)) {
-            const plan = parsed[key];
-            if (plan && Array.isArray(plan.categories)) {
-              const id = plan.id || `plan-${key}`;
-              const yr = plan.year || key;
-              const breakdown = calculateCompensationBreakdown(plan.compensation);
-              const monthlyNet = breakdown.monthly.netSalaryTakeHome;
-
-              plan.categories = plan.categories.filter(
-                (c) => c.id !== 'transportation-car'
-              );
-
-              const hasTransport = plan.categories.some(
-                (c) =>
-                  c.id === 'transportation' ||
-                  c.name.toLowerCase() === 'transportation'
-              );
-              const hasCarPayments = plan.categories.some(
-                (c) =>
-                  c.id === 'car-payments' ||
-                  c.name.toLowerCase() === 'car payments'
-              );
-
-              if (!hasTransport) {
-                plan.categories.splice(2, 0, {
-                  id: 'transportation',
-                  name: 'Transportation',
-                  recommendedPercent: 5,
-                  color: '#06b6d4',
-                  isDefault: true,
-                  monthlyAmount: Math.round((monthlyNet * 5) / 100),
-                });
-              }
-
-              if (!hasCarPayments) {
-                plan.categories.splice(3, 0, {
-                  id: 'car-payments',
-                  name: 'Car Payments',
-                  recommendedPercent: 8,
-                  color: '#f97316',
-                  isDefault: true,
-                  monthlyAmount: Math.round((monthlyNet * 8) / 100),
-                });
-              }
-
-              if (
-                !Array.isArray(plan.bonusCategories) ||
-                plan.bonusCategories.length === 0
-              ) {
-                plan.bonusCategories = buildRecommendedBonusCategories(
-                  plan.compensation
-                );
-              }
-
-              migrated[id] = {
-                ...plan,
-                id,
-                year: String(yr),
-              };
-            }
-          }
-          if (Object.keys(migrated).length > 0) {
-            return migrated;
-          }
-        }
+        const migrated = migratePlans(parsed);
+        if (migrated) return migrated;
       }
     } catch (e) {
       console.error(e);
     }
     const defaultPlan = createDefaultYearPlan(2026);
     return {
-      'plan-2026': { ...defaultPlan, id: 'plan-2026', year: '2026' },
+      'plan-2026': {
+        ...defaultPlan,
+        id: 'plan-2026',
+        year: '2026',
+        updatedAt: Date.now(),
+      },
     };
   });
 
@@ -443,6 +469,11 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [handleUndo, handleRedo]);
 
+  const [storageStatus, setStorageStatus] = useState('checking'); // 'checking' | 'synced' | 'saving' | 'offline'
+  const [showExportMenu, setShowExportMenu] = useState(false);
+  const exportMenuRef = useRef(null);
+  const hasInitializedDiskRef = useRef(false);
+
   const sortedPlans = useMemo(
     () =>
       Object.values(plans).sort(
@@ -454,6 +485,10 @@ export default function App() {
   const [activePlanId, setActivePlanId] = useState(
     () => sortedPlans[0]?.id || 'plan-2026'
   );
+  const [lastEditedPlanId, setLastEditedPlanId] = useState(
+    () => sortedPlans[0]?.id || 'plan-2026'
+  );
+  const [syncFeedback, setSyncFeedback] = useState(null); // 'salary' | 'bonus' | null
   const [activeMainView, setActiveMainView] = useState('planner'); // 'planner' | 'multi-year'
   const [activeTab, setActiveTab] = useState('monthly'); // 'monthly' | 'yearly'
   const [rangeStartPlanId, setRangeStartPlanId] = useState('');
@@ -468,12 +503,108 @@ export default function App() {
   const [newBonusCatName, setNewBonusCatName] = useState('');
   const [newBonusCatPercent, setNewBonusCatPercent] = useState('10');
 
+  // Close export dropdown when clicking outside
+  useEffect(() => {
+    function handleClickOutside(event) {
+      if (
+        exportMenuRef.current &&
+        !exportMenuRef.current.contains(event.target)
+      ) {
+        setShowExportMenu(false);
+      }
+    }
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  // Ensure activePlanId points to an existing plan
+  useEffect(() => {
+    if (!plans[activePlanId]) {
+      const first = sortedPlans[0];
+      if (first) setActivePlanId(first.id);
+    }
+  }, [plans, activePlanId, sortedPlans]);
+
+  // Initial load: Fetch persistent data from local disk API
+  useEffect(() => {
+    let isMounted = true;
+    async function loadFromDisk() {
+      try {
+        const res = await fetch('/api/budget');
+        if (!res.ok) throw new Error('API request failed');
+        const data = await res.json();
+
+        if (data && data.exists === false) {
+          // File does not exist yet on disk. Persist initial/localStorage data to data/budget-data.json
+          await fetch('/api/budget', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(plans),
+          });
+          if (isMounted) {
+            hasInitializedDiskRef.current = true;
+            setStorageStatus('synced');
+          }
+        } else if (data && typeof data === 'object') {
+          const migrated = migratePlans(data);
+          if (migrated && Object.keys(migrated).length > 0) {
+            if (isMounted) {
+              setPlans(migrated, { recordHistory: false });
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated));
+              hasInitializedDiskRef.current = true;
+              setStorageStatus('synced');
+            }
+          } else {
+            if (isMounted) {
+              hasInitializedDiskRef.current = true;
+              setStorageStatus('synced');
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('Could not connect to local disk API:', err);
+        if (isMounted) {
+          hasInitializedDiskRef.current = true;
+          setStorageStatus('offline');
+        }
+      }
+    }
+    loadFromDisk();
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  // Persist changes to localStorage immediately and debounced to local disk
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(plans));
     } catch (e) {
       console.error(e);
     }
+
+    if (!hasInitializedDiskRef.current) return;
+
+    setStorageStatus('saving');
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch('/api/budget', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(plans),
+        });
+        if (res.ok) {
+          setStorageStatus('synced');
+        } else {
+          setStorageStatus('offline');
+        }
+      } catch (err) {
+        console.warn('Failed to save to local disk:', err);
+        setStorageStatus('offline');
+      }
+    }, 300);
+
+    return () => clearTimeout(timer);
   }, [plans]);
 
   const currentPlan = plans[activePlanId] || sortedPlans[0];
@@ -489,6 +620,10 @@ export default function App() {
   const yearlyNetSalary = taxBreakdown.yearly.netSalary;
   const yearlyNetBonus = taxBreakdown.yearly.netBonus;
   const yearlyNetStock = taxBreakdown.yearly.netStock;
+  const grossStock = taxBreakdown.yearly.grossStock;
+  const potentialNetStock = taxBreakdown.yearly.potentialNetStock;
+  const isStockLiquidatable =
+    currentPlan.compensation.stockLiquidatable !== false;
   const yearlyNetTotal = taxBreakdown.yearly.netTotalTakeHome;
 
   const isMonthly = activeTab === 'monthly';
@@ -500,6 +635,14 @@ export default function App() {
     0
   );
   const totalYearlySalarySpent = totalMonthlySpent * 12;
+  const yearlySalaryAllocated = Math.min(
+    yearlyNetSalary,
+    totalYearlySalarySpent
+  );
+  const yearlySalaryLeftover = Math.max(
+    0,
+    yearlyNetSalary - yearlySalaryAllocated
+  );
   const activeSpent = Math.min(
     activeSalaryTakeHome,
     isMonthly ? totalMonthlySpent : totalYearlySalarySpent
@@ -552,11 +695,46 @@ export default function App() {
       ? Math.min(100, (yearlyBonusSaved / yearlyNetBonus) * 100)
       : 0;
 
+  // Combined Yearly Total (Monthly x 12 + Bonus + Liquidatable Stock)
+  const liquidStockIncluded = isStockLiquidatable ? yearlyNetStock : 0;
+  const combinedTotalSaved =
+    yearlySalarySaved + yearlyBonusSaved + liquidStockIncluded;
+  const combinedSavedPercent =
+    yearlyNetTotal > 0
+      ? Math.min(100, (combinedTotalSaved / yearlyNetTotal) * 100)
+      : 0;
+  const combinedTotalAllocated =
+    yearlySalaryAllocated + totalBonusSpent + liquidStockIncluded;
+  const combinedNonSavingsSpent = Math.max(
+    0,
+    Math.max(0, yearlySalaryAllocated - yearlySalarySaved) +
+      Math.max(0, totalBonusSpent - yearlyBonusSaved)
+  );
+  const combinedAllocatedPercent =
+    yearlyNetTotal > 0
+      ? Math.min(100, (combinedTotalAllocated / yearlyNetTotal) * 100)
+      : 0;
+  const combinedTotalLeftover = yearlySalaryLeftover + bonusLeftover;
+  const combinedLeftoverPercent =
+    yearlyNetTotal > 0
+      ? Math.min(100, (combinedTotalLeftover / yearlyNetTotal) * 100)
+      : 0;
+  const combinedYearNetWorth = combinedTotalSaved + combinedTotalLeftover;
+  const combinedNetWorthPercent =
+    yearlyNetTotal > 0
+      ? Math.min(100, (combinedYearNetWorth / yearlyNetTotal) * 100)
+      : 0;
+
   const updateCurrentPlan = (updater) => {
     const targetId = currentPlan.id;
+    const now = Date.now();
+    setLastEditedPlanId(targetId);
     setPlans((prev) => ({
       ...prev,
-      [targetId]: updater(prev[targetId]),
+      [targetId]: {
+        ...updater(prev[targetId]),
+        updatedAt: now,
+      },
     }));
   };
 
@@ -564,18 +742,25 @@ export default function App() {
     const cleanStr = String(newYearStr).replace(/-/g, '');
     const nextYear =
       cleanStr === '' ? '' : String(Math.max(0, Number(cleanStr) || 0));
+    setLastEditedPlanId(planId);
     setPlans((prev) => ({
       ...prev,
       [planId]: {
         ...prev[planId],
         year: nextYear,
+        updatedAt: Date.now(),
       },
     }));
   };
 
   const handleCompChange = (field, value) => {
     const safeValue =
-      field === 'filingStatus' ? value : Math.max(0, Number(value) || 0);
+      field === 'filingStatus'
+        ? value
+        : field === 'stockLiquidatable'
+          ? Boolean(value)
+          : Math.max(0, Number(value) || 0);
+    setLastEditedPlanId(currentPlan.id);
     updateCurrentPlan((plan) => {
       const nextComp = {
         ...plan.compensation,
@@ -653,12 +838,22 @@ export default function App() {
   };
 
   const handleCategoryNameChange = (id, newName) => {
-    updateCurrentPlan((plan) => ({
-      ...plan,
-      categories: plan.categories.map((c) =>
-        c.id === id ? { ...c, name: newName } : c
-      ),
-    }));
+    setLastEditedPlanId(currentPlan.id);
+    const now = Date.now();
+    setPlans((prev) => {
+      const next = {};
+      for (const planId of Object.keys(prev)) {
+        const plan = prev[planId];
+        next[planId] = {
+          ...plan,
+          categories: (plan.categories || []).map((c) =>
+            c.id === id ? { ...c, name: newName } : c
+          ),
+          updatedAt: planId === currentPlan.id ? now : plan.updatedAt,
+        };
+      }
+      return next;
+    });
   };
 
   const handleAddCategory = (e) => {
@@ -666,35 +861,53 @@ export default function App() {
     const name = newCategoryName.trim();
     if (!name) return;
     const pct = Math.max(0, Math.min(100, Number(newCategoryPercent) || 0));
-    const dollarInView = (activeSalaryTakeHome * pct) / 100;
-    const monthlyAmount = isMonthly ? dollarInView : dollarInView / 12;
     const color =
       CATEGORY_COLOR_PALETTE[
         currentPlan.categories.length % CATEGORY_COLOR_PALETTE.length
       ];
     const newId = `cat-${Date.now()}`;
+    const now = Date.now();
 
-    updateCurrentPlan((plan) => {
-      const withNew = [
-        ...plan.categories,
-        {
-          id: newId,
-          name,
-          recommendedPercent: null,
-          color,
-          monthlyAmount: 0,
-        },
-      ];
-      return {
-        ...plan,
-        categories: rebalanceCategories(
-          withNew,
-          newId,
-          Math.round(monthlyAmount),
-          monthlyNetSalary,
-          'monthlyAmount'
-        ),
-      };
+    setLastEditedPlanId(currentPlan.id);
+    setPlans((prev) => {
+      const next = {};
+      for (const planId of Object.keys(prev)) {
+        const plan = prev[planId];
+        const breakdown = calculateCompensationBreakdown(plan.compensation);
+        const planMonthlyNet = breakdown.monthly.netSalaryTakeHome;
+        const planMonthlyAmount = Math.round((planMonthlyNet * pct) / 100);
+
+        const exists = (plan.categories || []).some(
+          (c) => c.id === newId || c.name.toLowerCase() === name.toLowerCase()
+        );
+
+        if (exists) {
+          next[planId] = plan;
+        } else {
+          const withNew = [
+            ...(plan.categories || []),
+            {
+              id: newId,
+              name,
+              recommendedPercent: null,
+              color,
+              monthlyAmount: 0,
+            },
+          ];
+          next[planId] = {
+            ...plan,
+            categories: rebalanceCategories(
+              withNew,
+              newId,
+              planMonthlyAmount,
+              planMonthlyNet,
+              'monthlyAmount'
+            ),
+            updatedAt: planId === currentPlan.id ? now : plan.updatedAt || now,
+          };
+        }
+      }
+      return next;
     });
     setNewCategoryName('');
     setNewCategoryPercent('5');
@@ -765,12 +978,22 @@ export default function App() {
   };
 
   const handleBonusNameChange = (id, newName) => {
-    updateCurrentPlan((plan) => ({
-      ...plan,
-      bonusCategories: (plan.bonusCategories || []).map((c) =>
-        c.id === id ? { ...c, name: newName } : c
-      ),
-    }));
+    setLastEditedPlanId(currentPlan.id);
+    const now = Date.now();
+    setPlans((prev) => {
+      const next = {};
+      for (const planId of Object.keys(prev)) {
+        const plan = prev[planId];
+        next[planId] = {
+          ...plan,
+          bonusCategories: (plan.bonusCategories || []).map((c) =>
+            c.id === id ? { ...c, name: newName } : c
+          ),
+          updatedAt: planId === currentPlan.id ? now : plan.updatedAt,
+        };
+      }
+      return next;
+    });
   };
 
   const handleAddBonusCategory = (e) => {
@@ -778,34 +1001,53 @@ export default function App() {
     const name = newBonusCatName.trim();
     if (!name) return;
     const pct = Math.max(0, Math.min(100, Number(newBonusCatPercent) || 0));
-    const yearlyAmount = Math.round((yearlyNetBonus * pct) / 100);
     const color =
       CATEGORY_COLOR_PALETTE[
         bonusCategories.length % CATEGORY_COLOR_PALETTE.length
       ];
     const newId = `bonus-cat-${Date.now()}`;
+    const now = Date.now();
 
-    updateCurrentPlan((plan) => {
-      const withNew = [
-        ...(plan.bonusCategories || []),
-        {
-          id: newId,
-          name,
-          recommendedPercent: null,
-          color,
-          yearlyAmount: 0,
-        },
-      ];
-      return {
-        ...plan,
-        bonusCategories: rebalanceCategories(
-          withNew,
-          newId,
-          yearlyAmount,
-          yearlyNetBonus,
-          'yearlyAmount'
-        ),
-      };
+    setLastEditedPlanId(currentPlan.id);
+    setPlans((prev) => {
+      const next = {};
+      for (const planId of Object.keys(prev)) {
+        const plan = prev[planId];
+        const breakdown = calculateCompensationBreakdown(plan.compensation);
+        const planNetBonus = breakdown.yearly.netBonus;
+        const planYearlyAmount = Math.round((planNetBonus * pct) / 100);
+
+        const exists = (plan.bonusCategories || []).some(
+          (c) => c.id === newId || c.name.toLowerCase() === name.toLowerCase()
+        );
+
+        if (exists) {
+          next[planId] = plan;
+        } else {
+          const withNew = [
+            ...(plan.bonusCategories || []),
+            {
+              id: newId,
+              name,
+              recommendedPercent: null,
+              color,
+              yearlyAmount: 0,
+            },
+          ];
+          next[planId] = {
+            ...plan,
+            bonusCategories: rebalanceCategories(
+              withNew,
+              newId,
+              planYearlyAmount,
+              planNetBonus,
+              'yearlyAmount'
+            ),
+            updatedAt: planId === currentPlan.id ? now : plan.updatedAt || now,
+          };
+        }
+      }
+      return next;
     });
     setNewBonusCatName('');
     setNewBonusCatPercent('10');
@@ -825,23 +1067,168 @@ export default function App() {
     }));
   };
 
+  // Sync active year salary categories across all other existing years
+  const handleSyncSalaryCategoriesToAllYears = () => {
+    const sourcePlan = currentPlan;
+    const sourceBreakdown = calculateCompensationBreakdown(
+      sourcePlan.compensation
+    );
+    const sourceMonthlyNet = sourceBreakdown.monthly.netSalaryTakeHome;
+    const now = Date.now();
+
+    setPlans((prev) => {
+      const next = {};
+      for (const planId of Object.keys(prev)) {
+        if (planId === sourcePlan.id) {
+          next[planId] = { ...prev[planId], updatedAt: now };
+          continue;
+        }
+        const targetPlan = prev[planId];
+        const targetBreakdown = calculateCompensationBreakdown(
+          targetPlan.compensation
+        );
+        const targetMonthlyNet = targetBreakdown.monthly.netSalaryTakeHome;
+
+        const targetCategories = (sourcePlan.categories || []).map((c) => {
+          const pct =
+            sourceMonthlyNet > 0
+              ? (Number(c.monthlyAmount) || 0) / sourceMonthlyNet
+              : 0;
+          return {
+            ...c,
+            monthlyAmount: Math.round(targetMonthlyNet * pct),
+          };
+        });
+
+        next[planId] = {
+          ...targetPlan,
+          categories: targetCategories,
+          updatedAt: now,
+        };
+      }
+      return next;
+    });
+
+    setSyncFeedback('salary');
+    setTimeout(() => setSyncFeedback(null), 2000);
+  };
+
+  // Sync active year bonus categories across all other existing years
+  const handleSyncBonusCategoriesToAllYears = () => {
+    const sourcePlan = currentPlan;
+    const sourceBreakdown = calculateCompensationBreakdown(
+      sourcePlan.compensation
+    );
+    const sourceNetBonus = sourceBreakdown.yearly.netBonus;
+    const now = Date.now();
+
+    setPlans((prev) => {
+      const next = {};
+      for (const planId of Object.keys(prev)) {
+        if (planId === sourcePlan.id) {
+          next[planId] = { ...prev[planId], updatedAt: now };
+          continue;
+        }
+        const targetPlan = prev[planId];
+        const targetBreakdown = calculateCompensationBreakdown(
+          targetPlan.compensation
+        );
+        const targetNetBonus = targetBreakdown.yearly.netBonus;
+
+        const targetBonusCategories = (
+          sourcePlan.bonusCategories || []
+        ).map((c) => {
+          const pct =
+            sourceNetBonus > 0
+              ? (Number(c.yearlyAmount) || 0) / sourceNetBonus
+              : 0;
+          return {
+            ...c,
+            yearlyAmount: Math.round(targetNetBonus * pct),
+          };
+        });
+
+        next[planId] = {
+          ...targetPlan,
+          bonusCategories: targetBonusCategories,
+          updatedAt: now,
+        };
+      }
+      return next;
+    });
+
+    setSyncFeedback('bonus');
+    setTimeout(() => setSyncFeedback(null), 2000);
+  };
+
   const handleAddNextYear = () => {
     const years = sortedPlans.map((p) => Number(p.year) || 2026);
     const maxYear = years.length > 0 ? Math.max(...years) : 2025;
     const nextYear = String(maxYear + 1);
     const newId = `plan-${Date.now()}`;
+
+    // Select the most recently edited plan as the blueprint
+    const allPlans = Object.values(plans);
+    const mostRecentlyEditedPlan =
+      allPlans
+        .slice()
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0] ||
+      plans[lastEditedPlanId] ||
+      currentPlan;
+
+    const baseComp = {
+      ...(mostRecentlyEditedPlan.compensation || currentPlan.compensation),
+    };
+    const newBreakdown = calculateCompensationBreakdown(baseComp);
+    const newMonthlyNet = newBreakdown.monthly.netSalaryTakeHome;
+    const newNetBonus = newBreakdown.yearly.netBonus;
+
+    const sourceBreakdown = calculateCompensationBreakdown(
+      mostRecentlyEditedPlan.compensation
+    );
+    const sourceMonthlyNet = sourceBreakdown.monthly.netSalaryTakeHome;
+    const sourceNetBonus = sourceBreakdown.yearly.netBonus;
+
+    // Scale category amounts proportionally from the most recently edited year
+    const scaledCategories = (mostRecentlyEditedPlan.categories || []).map(
+      (c) => {
+        const pct =
+          sourceMonthlyNet > 0
+            ? (Number(c.monthlyAmount) || 0) / sourceMonthlyNet
+            : 0;
+        return {
+          ...c,
+          monthlyAmount: Math.round(newMonthlyNet * pct),
+        };
+      }
+    );
+
+    const scaledBonusCategories = (
+      mostRecentlyEditedPlan.bonusCategories || []
+    ).map((c) => {
+      const pct =
+        sourceNetBonus > 0
+          ? (Number(c.yearlyAmount) || 0) / sourceNetBonus
+          : 0;
+      return {
+        ...c,
+        yearlyAmount: Math.round(newNetBonus * pct),
+      };
+    });
+
+    const now = Date.now();
     setPlans((prev) => ({
       ...prev,
       [newId]: {
         id: newId,
         year: nextYear,
-        compensation: { ...currentPlan.compensation },
-        categories: currentPlan.categories.map((c) => ({ ...c })),
-        bonusCategories: (currentPlan.bonusCategories || []).map((c) => ({
-          ...c,
-        })),
+        compensation: baseComp,
+        categories: scaledCategories,
+        bonusCategories: scaledBonusCategories,
+        updatedAt: now,
       },
     }));
+    setLastEditedPlanId(newId);
     setActivePlanId(newId);
   };
 
@@ -872,6 +1259,81 @@ export default function App() {
     name: c.name,
     color: c.color,
     amount: Number(c.yearlyAmount) || 0,
+  }));
+
+  const combinedBreakdownItems = useMemo(() => {
+    const mergedMap = new Map();
+
+    (currentPlan.categories || []).forEach((c) => {
+      const yearlyAmt = (Number(c.monthlyAmount) || 0) * 12;
+      const key = (c.name || '').trim().toLowerCase() || c.id;
+      if (mergedMap.has(key)) {
+        const existing = mergedMap.get(key);
+        existing.monthlyYearlyAmount += yearlyAmt;
+        existing.amount += yearlyAmt;
+        existing.isSaved = existing.isSaved || isSavedCategory(c);
+      } else {
+        mergedMap.set(key, {
+          id: `combined-${c.id}`,
+          name: c.name,
+          color: c.color,
+          monthlyYearlyAmount: yearlyAmt,
+          bonusYearlyAmount: 0,
+          stockYearlyAmount: 0,
+          amount: yearlyAmt,
+          isSaved: isSavedCategory(c),
+        });
+      }
+    });
+
+    (bonusCategories || []).forEach((c) => {
+      const yearlyAmt = Number(c.yearlyAmount) || 0;
+      const key = (c.name || '').trim().toLowerCase() || c.id;
+      if (mergedMap.has(key)) {
+        const existing = mergedMap.get(key);
+        existing.bonusYearlyAmount += yearlyAmt;
+        existing.amount += yearlyAmt;
+        existing.isSaved = existing.isSaved || isSavedCategory(c);
+      } else {
+        mergedMap.set(key, {
+          id: `combined-${c.id}`,
+          name: c.name,
+          color: c.color,
+          monthlyYearlyAmount: 0,
+          bonusYearlyAmount: yearlyAmt,
+          stockYearlyAmount: 0,
+          amount: yearlyAmt,
+          isSaved: isSavedCategory(c),
+        });
+      }
+    });
+
+    if (isStockLiquidatable && yearlyNetStock > 0) {
+      mergedMap.set('__liquidatable_stock__', {
+        id: 'combined-liquid-stock',
+        name: 'Stock / Equity (Liquidatable)',
+        color: '#6366f1', // indigo-500
+        monthlyYearlyAmount: 0,
+        bonusYearlyAmount: 0,
+        stockYearlyAmount: yearlyNetStock,
+        amount: yearlyNetStock,
+        isSaved: true,
+      });
+    }
+
+    return Array.from(mergedMap.values());
+  }, [
+    currentPlan.categories,
+    bonusCategories,
+    isStockLiquidatable,
+    yearlyNetStock,
+  ]);
+
+  const combinedPieItems = combinedBreakdownItems.map((item) => ({
+    id: item.id,
+    name: item.name,
+    color: item.color,
+    amount: item.amount,
   }));
 
   const multiYearData = useMemo(() => {
@@ -1063,7 +1525,42 @@ export default function App() {
       <div className="max-w-4xl mx-auto space-y-6">
         {/* Header Bar */}
         <div className="bg-white rounded-2xl p-5 shadow-xs border border-slate-200/80 flex flex-wrap items-center justify-between gap-4">
-          <h1 className="text-xl font-bold text-slate-900">Budget Planner</h1>
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="text-xl font-bold text-slate-900">Budget Planner</h1>
+            {storageStatus === 'synced' && (
+              <span
+                title="Data is saved locally on this machine to data/budget-data.json (gitignored)"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/80"
+              >
+                <HardDrive className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Saved locally</span>
+              </span>
+            )}
+            {storageStatus === 'saving' && (
+              <span
+                title="Saving changes to data/budget-data.json..."
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-full bg-blue-50 text-blue-700 border border-blue-200/80 animate-pulse"
+              >
+                <HardDrive className="w-3.5 h-3.5 text-blue-600" />
+                <span>Saving to disk...</span>
+              </span>
+            )}
+            {storageStatus === 'checking' && (
+              <span
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-full bg-slate-100 text-slate-600 border border-slate-200/80"
+              >
+                <span>Checking local disk...</span>
+              </span>
+            )}
+            {storageStatus === 'offline' && (
+              <span
+                title="Running in browser-only mode (data saved to localStorage)"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-full bg-amber-50 text-amber-700 border border-amber-200/80"
+              >
+                <span>Browser storage</span>
+              </span>
+            )}
+          </div>
 
           <div className="flex flex-wrap items-center gap-2">
             {/* Top-Level Main View Switcher */}
@@ -1123,6 +1620,70 @@ export default function App() {
               >
                 <Redo2 className="w-4 h-4" />
               </button>
+            </div>
+
+            {/* Export CSV Dropdown */}
+            <div className="relative" ref={exportMenuRef}>
+              <button
+                type="button"
+                onClick={() => setShowExportMenu((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition cursor-pointer shadow-xs"
+              >
+                <Download className="w-4 h-4" />
+                <span>Export CSV</span>
+                <ChevronDown
+                  className={`w-3.5 h-3.5 transition-transform ${
+                    showExportMenu ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {showExportMenu && (
+                <div className="absolute right-0 mt-2 w-64 bg-white rounded-xl shadow-lg border border-slate-200 py-1.5 z-30 text-sm animate-in fade-in slide-in-from-top-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const csv = generateYearPlanCsv(currentPlan);
+                      downloadCsv(
+                        `budget-${currentPlan.year || 'year'}.csv`,
+                        csv
+                      );
+                      setShowExportMenu(false);
+                    }}
+                    className="w-full text-left px-4 py-2.5 hover:bg-slate-50 flex items-center gap-2.5 text-slate-700 hover:text-slate-900 cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <div>
+                      <div className="font-semibold text-slate-900">
+                        Export {currentPlan.year} Plan (.csv)
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        Detailed salary, tax & bonus breakdown
+                      </div>
+                    </div>
+                  </button>
+                  <div className="border-t border-slate-100 my-1" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const csv = generateAllYearsCsv(plans);
+                      downloadCsv('budget-all-years.csv', csv);
+                      setShowExportMenu(false);
+                    }}
+                    className="w-full text-left px-4 py-2.5 hover:bg-slate-50 flex items-center gap-2.5 text-slate-700 hover:text-slate-900 cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-4 h-4 text-blue-600 shrink-0" />
+                    <div>
+                      <div className="font-semibold text-slate-900">
+                        Export All Years (.csv)
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        Multi-year overview & itemized items
+                      </div>
+                    </div>
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1272,15 +1833,52 @@ export default function App() {
             </div>
 
             <div>
-              <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
-                Stock Options / Yr
-              </label>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  {isStockLiquidatable
+                    ? 'Stock Options / Yr'
+                    : 'Stock (Current Price) / Yr'}
+                </label>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleCompChange('stockLiquidatable', !isStockLiquidatable)
+                  }
+                  title={
+                    isStockLiquidatable
+                      ? 'Stock can be liquidated: included in Saved, Net Worth & Total Take-Home'
+                      : 'Stock cannot be liquidated: tracked at current price only, excluded from Saved & Net Worth'
+                  }
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold transition cursor-pointer border ${
+                    isStockLiquidatable
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                      : 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'
+                  }`}
+                >
+                  {isStockLiquidatable ? (
+                    <>
+                      <Unlock className="w-3 h-3" />
+                      <span>Liquidatable</span>
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="w-3 h-3" />
+                      <span>Not Liquidatable</span>
+                    </>
+                  )}
+                </button>
+              </div>
               <EditableNumberInput
                 prefix="$"
                 step="1000"
                 value={currentPlan.compensation.stockOptions}
                 onChange={(val) => handleCompChange('stockOptions', val)}
               />
+              {!isStockLiquidatable && grossStock > 0 && (
+                <div className="mt-1 text-[11px] text-amber-700 font-medium">
+                  Current price only — not added to Total Net Worth or Saved
+                </div>
+              )}
             </div>
           </div>
 
@@ -1306,7 +1904,33 @@ export default function App() {
               <div className="h-8 w-px bg-slate-700 hidden sm:block" />
 
               <div>
-                <div className="text-xs text-slate-400">Total Yearly Take-Home</div>
+                <div className="text-xs text-slate-400">
+                  {isStockLiquidatable
+                    ? 'Net Stock (Liquidatable)'
+                    : 'Stock (Current Price)'}
+                </div>
+                {isStockLiquidatable ? (
+                  <div className="text-xl font-bold text-indigo-400">
+                    ${formatMoney(yearlyNetStock)}/yr
+                  </div>
+                ) : (
+                  <div className="flex items-baseline gap-1.5">
+                    <span className="text-xl font-bold text-slate-400">
+                      ${formatMoney(grossStock)}
+                    </span>
+                    <span className="text-[11px] font-semibold text-amber-400/90">
+                      (Unliquidated • Excluded)
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="h-8 w-px bg-slate-700 hidden sm:block" />
+
+              <div>
+                <div className="text-xs text-slate-400">
+                  Total Yearly Take-Home
+                </div>
                 <div className="text-xl font-bold text-emerald-400">
                   ${formatMoney(yearlyNetTotal)}/yr
                 </div>
@@ -1519,7 +2143,7 @@ export default function App() {
                     Sal ${formatMoney(multiYearData.totalSalarySaved)} + Bon $
                     {formatMoney(multiYearData.totalBonusSaved)}
                     {multiYearData.totalLiquidStockSaved > 0
-                      ? ` + Stk ${formatMoney(multiYearData.totalLiquidStockSaved)}`
+                      ? ` + Stk $${formatMoney(multiYearData.totalLiquidStockSaved)}`
                       : ''}{' '}
                     saved
                   </div>
@@ -1583,7 +2207,7 @@ export default function App() {
                       : 0}
                     % of total saved
                     {multiYearData.totalUnliquidatedStock > 0
-                      ? ` (${formatMoney(multiYearData.totalUnliquidatedStock)} unliquidated excluded)`
+                      ? ` ($${formatMoney(multiYearData.totalUnliquidatedStock)} unliquidated excluded)`
                       : ''}
                   </div>
                 </div>
@@ -1770,14 +2394,36 @@ export default function App() {
             <h2 className="text-base font-bold text-slate-900">
               {isMonthly ? 'Monthly Salary Budget' : 'Yearly Salary Budget'}
             </h2>
-            <button
-              type="button"
-              onClick={handleResetSalaryCategories}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition cursor-pointer"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Reset
-            </button>
+            <div className="flex items-center gap-2">
+              {sortedPlans.length > 1 && (
+                <button
+                  type="button"
+                  onClick={handleSyncSalaryCategoriesToAllYears}
+                  title="Copy these categories to all other budget years (scaled to each year's net salary)"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 transition cursor-pointer"
+                >
+                  {syncFeedback === 'salary' ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      <span className="text-emerald-700 font-bold">Synced!</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Sync across years</span>
+                    </>
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleResetSalaryCategories}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Reset
+              </button>
+            </div>
           </div>
 
           <div
@@ -1973,14 +2619,36 @@ export default function App() {
               <h2 className="text-base font-bold text-slate-900">
                 Yearly Bonus Split
               </h2>
-              <button
-                type="button"
-                onClick={handleResetBonusCategories}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                Reset Bonus
-              </button>
+              <div className="flex items-center gap-2">
+                {sortedPlans.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={handleSyncBonusCategoriesToAllYears}
+                    title="Copy these bonus categories to all other budget years (scaled to each year's net bonus)"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 transition cursor-pointer"
+                  >
+                    {syncFeedback === 'bonus' ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                        <span className="text-emerald-700 font-bold">Synced!</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Sync across years</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleResetBonusCategories}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Reset Bonus
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
@@ -2155,6 +2823,298 @@ export default function App() {
                 Add
               </button>
             </form>
+          </div>
+        )}
+
+        {/* Yearly Total Combined Section (Monthly + Bonus + Stock, Shown in Yearly Tab Only) */}
+        {!isMultiYear && !isMonthly && (
+          <div className="bg-white rounded-2xl p-6 shadow-xs border border-slate-200/80 space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  Yearly Total (Monthly + Bonus + Stock Combined)
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Full-year summary combining Annualized Monthly Salary (×12),
+                  Annual Bonus, and Stock Options
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleCompChange('stockLiquidatable', !isStockLiquidatable)
+                  }
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition cursor-pointer border ${
+                    isStockLiquidatable
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                      : 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'
+                  }`}
+                >
+                  {isStockLiquidatable ? (
+                    <>
+                      <Unlock className="w-3.5 h-3.5" />
+                      <span>Stock: Liquidatable (Included in Total & Saved)</span>
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>
+                        Stock: Not Liquidatable (Current Price Only — Excluded)
+                      </span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* 3-Source Combined Pillars (Monthly + Bonus + Stock) */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 rounded-xl bg-slate-900 text-white">
+              <div className="p-3 rounded-lg bg-slate-800/80">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                  1. Monthly Salary (×12)
+                </div>
+                <div className="text-lg font-bold text-white mt-0.5">
+                  ${formatMoney(yearlyNetSalary)}/yr
+                </div>
+                <div className="text-xs text-slate-400 mt-0.5">
+                  ${formatMoney(monthlyNetSalary)}/mo net take-home
+                </div>
+              </div>
+
+              <div className="p-3 rounded-lg bg-slate-800/80">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-amber-400">
+                  2. Annual Bonus (Net)
+                </div>
+                <div className="text-lg font-bold text-amber-300 mt-0.5">
+                  ${formatMoney(yearlyNetBonus)}/yr
+                </div>
+                <div className="text-xs text-slate-400 mt-0.5">
+                  ${formatMoney(currentPlan.compensation.bonus)} gross bonus
+                </div>
+              </div>
+
+              <div className="p-3 rounded-lg bg-slate-800/80">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-indigo-400">
+                    3. Stock / Equity
+                  </span>
+                  <span
+                    className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                      isStockLiquidatable
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-amber-500/20 text-amber-300'
+                    }`}
+                  >
+                    {isStockLiquidatable ? 'Liquidatable' : 'Not Liquidatable'}
+                  </span>
+                </div>
+                {isStockLiquidatable ? (
+                  <>
+                    <div className="text-lg font-bold text-indigo-300 mt-0.5">
+                      ${formatMoney(yearlyNetStock)}/yr
+                    </div>
+                    <div className="text-xs text-slate-400 mt-0.5">
+                      ${formatMoney(grossStock)} gross • Added to Saved & Net Worth
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="text-lg font-bold text-slate-400 mt-0.5">
+                      $0 included{' '}
+                      <span className="text-xs font-normal text-amber-300">
+                        (${formatMoney(grossStock)} current price)
+                      </span>
+                    </div>
+                    <div className="text-xs text-amber-400/90 mt-0.5">
+                      Not liquidatable — excluded from Total, Saved & Net Worth
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Combined Summary & Net Worth Cards */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="text-xs font-medium text-slate-500">
+                  Combined Take-Home
+                </div>
+                <div className="text-2xl font-bold text-slate-900 mt-1">
+                  ${formatMoney(yearlyNetTotal)}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-1">
+                  Monthly + Bonus{isStockLiquidatable ? ' + Stock' : ''}
+                </div>
+              </div>
+
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="text-xs font-medium text-slate-500">
+                  Total Allocated ({combinedAllocatedPercent.toFixed(0)}%)
+                </div>
+                <div className="text-2xl font-bold text-slate-900 mt-1">
+                  ${formatMoney(combinedTotalAllocated)}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-1">
+                  Expenses: ${formatMoney(combinedNonSavingsSpent)}/yr
+                </div>
+              </div>
+
+              <div className="p-4 rounded-xl bg-violet-50/70 border border-violet-200">
+                <div className="text-xs font-medium text-violet-700">
+                  Total Saved ({combinedSavedPercent.toFixed(0)}%)
+                </div>
+                <div className="text-2xl font-bold text-violet-800 mt-1">
+                  ${formatMoney(combinedTotalSaved)}
+                </div>
+                <div className="text-[11px] text-violet-600 mt-1">
+                  Sal ${formatMoney(yearlySalarySaved)} + Bon $
+                  {formatMoney(yearlyBonusSaved)}
+                  {isStockLiquidatable && yearlyNetStock > 0
+                    ? ` + Stk $${formatMoney(yearlyNetStock)}`
+                    : ''}
+                </div>
+              </div>
+
+              <div className="p-4 rounded-xl bg-emerald-50/70 border border-emerald-200">
+                <div className="text-xs font-medium text-emerald-700">
+                  Total Leftover ({combinedLeftoverPercent.toFixed(0)}%)
+                </div>
+                <div className="text-2xl font-bold text-emerald-700 mt-1">
+                  ${formatMoney(combinedTotalLeftover)}
+                </div>
+                <div className="text-[11px] text-emerald-600 mt-1">
+                  Sal ${formatMoney(yearlySalaryLeftover)} + Bon $
+                  {formatMoney(bonusLeftover)}
+                </div>
+              </div>
+
+              <div className="p-4 rounded-xl bg-blue-50/80 border border-blue-200">
+                <div className="text-xs font-bold text-blue-800">
+                  Total Year Net Worth ({combinedNetWorthPercent.toFixed(0)}%)
+                </div>
+                <div className="text-2xl font-bold text-blue-900 mt-1">
+                  ${formatMoney(combinedYearNetWorth)}
+                </div>
+                <div className="text-[11px] text-blue-700 mt-1">
+                  Saved + Leftover
+                  {!isStockLiquidatable && grossStock > 0
+                    ? ' (Excl. unliquidated stock)'
+                    : ''}
+                </div>
+              </div>
+            </div>
+
+            <BudgetPieChart
+              items={combinedPieItems}
+              totalBase={yearlyNetTotal}
+            />
+
+            {/* Combined Breakdown Table */}
+            <div className="space-y-2.5">
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-400 px-1">
+                Combined Annual Breakdown (Monthly × 12 + Bonus + Stock)
+              </div>
+
+              {combinedBreakdownItems.map((item) => {
+                const pct =
+                  yearlyNetTotal > 0
+                    ? Math.round(((item.amount / yearlyNetTotal) * 100) * 10) /
+                      10
+                    : 0;
+                return (
+                  <div
+                    key={item.id}
+                    className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-3">
+                      <span
+                        className="w-3.5 h-3.5 rounded-full shrink-0"
+                        style={{ backgroundColor: item.color }}
+                      />
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-slate-900">
+                            {item.name}
+                          </span>
+                          {item.isSaved && (
+                            <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide rounded-full bg-violet-100 text-violet-700">
+                              Saved / Net Worth
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 mt-0.5">
+                          {item.monthlyYearlyAmount > 0 && (
+                            <span>
+                              Monthly (×12): $
+                              {formatMoney(item.monthlyYearlyAmount)}/yr ($
+                              {formatMoney(item.monthlyYearlyAmount / 12)}/mo)
+                            </span>
+                          )}
+                          {item.bonusYearlyAmount > 0 && (
+                            <span>
+                              Bonus: ${formatMoney(item.bonusYearlyAmount)}/yr
+                            </span>
+                          )}
+                          {item.stockYearlyAmount > 0 && (
+                            <span>
+                              Liquidatable Stock (Net): $
+                              {formatMoney(item.stockYearlyAmount)}/yr
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-4 sm:justify-end">
+                      <div className="text-right">
+                        <div className="text-base font-bold text-slate-900">
+                          ${formatMoney(item.amount)}/yr
+                        </div>
+                        <div className="text-xs font-medium text-slate-500">
+                          {pct.toFixed(1)}% of combined take-home
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {!isStockLiquidatable && grossStock > 0 && (
+                <div className="p-3.5 rounded-xl bg-amber-50/60 border border-amber-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <span className="w-3.5 h-3.5 rounded-full shrink-0 bg-amber-400" />
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-slate-800">
+                          Stock (Current Price — Not Liquidatable)
+                        </span>
+                        <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide rounded-full bg-amber-100 text-amber-800">
+                          Excluded from Total, Saved & Net Worth
+                        </span>
+                      </div>
+                      <div className="text-xs text-amber-800/80 mt-0.5">
+                        Tracked at current price (${formatMoney(grossStock)} gross
+                        {potentialNetStock > 0
+                          ? ` • ~$${formatMoney(potentialNetStock)} est. net if liquidated`
+                          : ''}
+                        ) — not counted toward liquid take-home, savings, or year net worth
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="text-right">
+                    <div className="text-base font-bold text-amber-900">
+                      ${formatMoney(grossStock)} (Current Price)
+                    </div>
+                    <div className="text-xs font-medium text-amber-700">
+                      $0 added to yearly total
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>

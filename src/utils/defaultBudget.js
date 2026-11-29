@@ -81,6 +81,7 @@ export const DEFAULT_COMPENSATION = {
   salary: 140000,
   bonus: 15000,
   stockOptions: 25000,
+  stockLiquidatable: true,
   filingStatus: 'single',
 };
 
