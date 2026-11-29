@@ -17,11 +17,14 @@ import {
   Scissors,
   Calendar,
 } from 'lucide-react';
-import { calculateCompensationBreakdown } from './utils/taxCalculator.js';
+import {
+  calculateCompensationBreakdown,
+  calculateYearPlanBreakdown,
+} from './utils/taxCalculator.js';
 import {
   CATEGORY_COLOR_PALETTE,
-  buildRecommendedCategoriesForSalary,
-  buildRecommendedBonusCategories,
+  buildRecommendedCategoriesFromMonthlyNet,
+  buildRecommendedBonusCategoriesFromNetBonus,
   createDefaultYearPlan,
 } from './utils/defaultBudget.js';
 import {
@@ -40,6 +43,7 @@ import {
   splitPeriod,
   formatPeriodRange,
   normalizePeriods,
+  normalizePeriodCompensation,
   getYearlySalarySpent,
   getYearlySalaryAllocated,
   getYearlySalarySaved,
@@ -360,26 +364,33 @@ function migratePlans(parsed) {
         const id = rawPlan.id || `plan-${key}`;
         const yr = rawPlan.year || key;
 
-        // Convert legacy single-budget plans into a single Jan-Dec period
+        // Convert legacy single-budget plans into periods with per-period compensation
         const plan = migratePlanToPeriods({ ...rawPlan, id });
-        const breakdown = calculateCompensationBreakdown(
-          plan.compensation,
-          getTrackedMonths(plan)
-        );
-        const monthlyNet = breakdown.monthly.netSalaryTakeHome;
+        const breakdown = calculateYearPlanBreakdown(plan);
 
-        plan.periods = plan.periods.map((period) => ({
-          ...period,
-          categories: migrateLegacyCategoryList(period.categories, monthlyNet),
-        }));
+        plan.periods = plan.periods.map((period) => {
+          const periodNetMo =
+            breakdown.byPeriodId[period.id]?.monthlyNetSalary ??
+            breakdown.monthly.netSalaryTakeHome;
+          return {
+            ...period,
+            compensation: normalizePeriodCompensation(
+              period.compensation,
+              rawPlan.compensation
+            ),
+            categories: migrateLegacyCategoryList(
+              period.categories,
+              periodNetMo
+            ),
+          };
+        });
 
         if (
           !Array.isArray(plan.bonusCategories) ||
           plan.bonusCategories.length === 0
         ) {
-          plan.bonusCategories = buildRecommendedBonusCategories(
-            plan.compensation,
-            getTrackedMonths(plan)
+          plan.bonusCategories = buildRecommendedBonusCategoriesFromNetBonus(
+            breakdown.yearly.netBonus
           );
         }
 
@@ -663,10 +674,7 @@ export default function App() {
 
   const taxBreakdown = useMemo(() => {
     if (!currentPlan) return null;
-    return calculateCompensationBreakdown(
-      currentPlan.compensation,
-      getTrackedMonths(currentPlan)
-    );
+    return calculateYearPlanBreakdown(currentPlan);
   }, [currentPlan]);
 
   if (!currentPlan || !currentPeriod || !taxBreakdown) return null;
@@ -674,15 +682,35 @@ export default function App() {
   const activeCategories = currentPeriod.categories || [];
   const activePeriodMonths = periodLength(currentPeriod);
   const hasMultiplePeriods = currentPeriods.length > 1;
+  const activePeriodComp = normalizePeriodCompensation(
+    currentPeriod.compensation,
+    currentPlan.compensation
+  );
+  const activePeriodTax =
+    taxBreakdown.byPeriodId[currentPeriod.id] || taxBreakdown.periods[0];
 
-  const monthlyNetSalary = taxBreakdown.monthly.netSalaryTakeHome;
+  // Monthly net salary for the active period (used in Monthly View & sliders)
+  const monthlyNetSalary =
+    activePeriodTax?.monthlyNetSalary ??
+    taxBreakdown.monthly.netSalaryTakeHome;
+  const avgMonthlyNetSalary = taxBreakdown.monthly.netSalaryTakeHome;
   const yearlyNetSalary = taxBreakdown.yearly.netSalary;
   const yearlyNetBonus = taxBreakdown.yearly.netBonus;
   const yearlyNetStock = taxBreakdown.yearly.netStock;
   const grossStock = taxBreakdown.yearly.grossStock;
+  const unliquidatedStockGross =
+    taxBreakdown.yearly.unliquidatedStockCurrentPrice;
   const potentialNetStock = taxBreakdown.yearly.potentialNetStock;
-  const isStockLiquidatable =
-    currentPlan.compensation.stockLiquidatable !== false;
+  const isPeriodStockLiquidatable =
+    activePeriodComp.stockLiquidatable !== false;
+  const isBonusStockProrated = activePeriodComp.bonusStockProrated !== false;
+  const isStockLiquidatable = taxBreakdown.yearly.stockLiquidatable !== false;
+  const hasLiquidatableStock = Boolean(
+    taxBreakdown.yearly.hasLiquidatableStock
+  );
+  const hasUnliquidatedStock = Boolean(
+    taxBreakdown.yearly.hasUnliquidatedStock
+  );
   const yearlyNetTotal = taxBreakdown.yearly.netTotalTakeHome;
 
   const isMonthly = activeTab === 'monthly';
@@ -697,7 +725,7 @@ export default function App() {
   const totalYearlySalarySpent = getYearlySalarySpent(currentPlan);
   const yearlySalaryAllocated = Math.min(
     yearlyNetSalary,
-    getYearlySalaryAllocated(currentPlan, monthlyNetSalary)
+    getYearlySalaryAllocated(currentPlan, taxBreakdown.byPeriodId)
   );
   const yearlySalaryLeftover = Math.max(
     0,
@@ -740,8 +768,9 @@ export default function App() {
       ? Math.min(100, (yearlyBonusSaved / yearlyNetBonus) * 100)
       : 0;
 
-  // Combined Yearly Total (Monthly x 12 + Bonus + Liquidatable Stock)
-  const liquidStockIncluded = isStockLiquidatable ? yearlyNetStock : 0;
+  // Combined Yearly Total (Tracked Salary + Bonus + Liquidatable Stock)
+  // `yearlyNetStock` from calculateYearPlanBreakdown already includes only liquidatable stock
+  const liquidStockIncluded = yearlyNetStock;
   const combinedTotalSaved =
     yearlySalarySaved + yearlyBonusSaved + liquidStockIncluded;
   const combinedSavedPercent =
@@ -811,64 +840,132 @@ export default function App() {
     }));
   };
 
+  // Re-normalizes periods and scales down any period's monthly categories or
+  // the year's bonus categories if they exceed the updated net caps.
+  const clampPlanToIncome = (draftPlan) => {
+    const normalizedPeriods = normalizePeriods(
+      draftPlan.periods || [],
+      draftPlan.compensation
+    );
+    const nextTax = calculateYearPlanBreakdown({
+      ...draftPlan,
+      periods: normalizedPeriods,
+    });
+
+    const clampedPeriods = normalizedPeriods.map((period) => {
+      const cap =
+        nextTax.byPeriodId[period.id]?.monthlyNetSalary ??
+        nextTax.monthly.netSalaryTakeHome;
+      const curSum = periodMonthlySpent(period);
+      if (!(curSum > cap && curSum > 0)) return period;
+      return {
+        ...period,
+        categories: (period.categories || []).map((c) => ({
+          ...c,
+          monthlyAmount: ((Number(c.monthlyAmount) || 0) * cap) / curSum,
+        })),
+      };
+    });
+
+    const nextBonusCap = nextTax.yearly.netBonus;
+    const curBonusList = draftPlan.bonusCategories || [];
+    const curBonusSum = curBonusList.reduce(
+      (s, c) => s + (Number(c.yearlyAmount) || 0),
+      0
+    );
+    const nextBonusCategories =
+      curBonusSum > nextBonusCap && curBonusSum > 0
+        ? curBonusList.map((c) => ({
+            ...c,
+            yearlyAmount:
+              ((Number(c.yearlyAmount) || 0) * nextBonusCap) / curBonusSum,
+          }))
+        : curBonusList;
+
+    return {
+      ...draftPlan,
+      periods: clampedPeriods,
+      bonusCategories: nextBonusCategories,
+    };
+  };
+
+  // Updates compensation for the active period (or tax filingStatus for the year)
   const handleCompChange = (field, value) => {
     const safeValue =
       field === 'filingStatus'
         ? value
-        : field === 'stockLiquidatable'
+        : field === 'stockLiquidatable' || field === 'bonusStockProrated'
           ? Boolean(value)
           : Math.max(0, Number(value) || 0);
+    const targetPeriodId = currentPeriod.id;
     setLastEditedPlanId(currentPlan.id);
-    updateCurrentPlan((plan) => {
-      const nextComp = {
-        ...plan.compensation,
-        [field]: safeValue,
-      };
-      const nextTax = calculateCompensationBreakdown(
-        nextComp,
-        getTrackedMonths(plan)
-      );
-      const nextMonthlyCap = nextTax.monthly.netSalaryTakeHome;
-      const nextBonusCap = nextTax.yearly.netBonus;
 
-      // Scale down any period whose monthly budget exceeds the new take-home
+    updateCurrentPlan((plan) => {
+      if (field === 'filingStatus') {
+        return clampPlanToIncome({
+          ...plan,
+          compensation: {
+            ...plan.compensation,
+            filingStatus: safeValue,
+          },
+        });
+      }
+
       const nextPeriods = (plan.periods || []).map((period) => {
-        const cats = period.categories || [];
-        const curMonthlySum = periodMonthlySpent(period);
-        if (!(curMonthlySum > nextMonthlyCap && curMonthlySum > 0)) {
-          return period;
-        }
+        if (period.id !== targetPeriodId) return period;
+        const baseComp = normalizePeriodCompensation(
+          period.compensation,
+          plan.compensation
+        );
         return {
           ...period,
-          categories: cats.map((c) => ({
-            ...c,
-            monthlyAmount:
-              ((Number(c.monthlyAmount) || 0) * nextMonthlyCap) / curMonthlySum,
-          })),
+          compensation: {
+            ...baseComp,
+            [field]: safeValue,
+          },
         };
       });
 
-      const curBonusList = plan.bonusCategories || [];
-      const curBonusSum = curBonusList.reduce(
-        (s, c) => s + (Number(c.yearlyAmount) || 0),
-        0
-      );
-      const nextBonusCategories =
-        curBonusSum > nextBonusCap && curBonusSum > 0
-          ? curBonusList.map((c) => ({
-              ...c,
-              yearlyAmount:
-                ((Number(c.yearlyAmount) || 0) * nextBonusCap) / curBonusSum,
-            }))
-          : curBonusList;
+      // Keep plan-level compensation mirror synced when single-period
+      const nextPlanComp =
+        nextPeriods.length === 1
+          ? {
+              ...plan.compensation,
+              ...nextPeriods[0].compensation,
+            }
+          : plan.compensation;
 
-      return {
+      return clampPlanToIncome({
         ...plan,
-        compensation: nextComp,
+        compensation: nextPlanComp,
         periods: nextPeriods,
-        bonusCategories: nextBonusCategories,
-      };
+      });
     });
+  };
+
+  // Toggles stockLiquidatable across all periods of the current year (used in Yearly Combined card)
+  const handleToggleYearStockLiquidatable = () => {
+    const nextVal = !isStockLiquidatable;
+    setLastEditedPlanId(currentPlan.id);
+    updateCurrentPlan((plan) =>
+      clampPlanToIncome({
+        ...plan,
+        compensation: {
+          ...plan.compensation,
+          stockLiquidatable: nextVal,
+        },
+        periods: (plan.periods || []).map((period) => ({
+          ...period,
+          compensation: {
+            ...normalizePeriodCompensation(
+              period.compensation,
+              plan.compensation
+            ),
+            stockLiquidatable: nextVal,
+          },
+        })),
+      })
+    );
   };
 
   // Salary Category Handlers (operate on the active period)
@@ -941,12 +1038,7 @@ export default function App() {
       const next = {};
       for (const planId of Object.keys(prev)) {
         const plan = prev[planId];
-        const breakdown = calculateCompensationBreakdown(
-          plan.compensation,
-          getTrackedMonths(plan)
-        );
-        const planMonthlyNet = breakdown.monthly.netSalaryTakeHome;
-        const planMonthlyAmount = Math.round((planMonthlyNet * pct) / 100);
+        const breakdown = calculateYearPlanBreakdown(plan);
 
         let changed = false;
         const nextPeriods = (plan.periods || []).map((period) => {
@@ -958,6 +1050,12 @@ export default function App() {
           );
           if (exists) return period;
           changed = true;
+          const periodMonthlyNet =
+            breakdown.byPeriodId[period.id]?.monthlyNetSalary ??
+            breakdown.monthly.netSalaryTakeHome;
+          const periodMonthlyAmount = Math.round(
+            (periodMonthlyNet * pct) / 100
+          );
           const withNew = [
             ...cats,
             {
@@ -973,8 +1071,8 @@ export default function App() {
             categories: rebalanceCategories(
               withNew,
               newId,
-              planMonthlyAmount,
-              planMonthlyNet,
+              periodMonthlyAmount,
+              periodMonthlyNet,
               'monthlyAmount'
             ),
           };
@@ -1015,35 +1113,24 @@ export default function App() {
   };
 
   const handleResetSalaryCategories = () => {
-    updateCurrentPeriod((_categories, plan) =>
-      buildRecommendedCategoriesForSalary(
-        plan.compensation.salary,
-        plan.compensation.filingStatus,
-        getTrackedMonths(plan)
-      )
-    );
-  };
-
-  // Clamps any period's monthly categories down if changing trackedMonths lowered
-  // the monthly net salary take-home below that period's current sum.
-  const clampPeriodsToCompensation = (periods, compensation) => {
-    const normalized = normalizePeriods(periods);
-    const tracked = normalized.reduce((s, p) => s + periodLength(p), 0);
-    const nextTax = calculateCompensationBreakdown(compensation, tracked);
-    const nextMonthlyCap = nextTax.monthly.netSalaryTakeHome;
-    const curBonusSum = 0; // unused here
-    void curBonusSum;
-
-    return normalized.map((period) => {
-      const curSum = periodMonthlySpent(period);
-      if (!(curSum > nextMonthlyCap && curSum > 0)) return period;
+    const targetPeriodId = currentPeriod.id;
+    updateCurrentPlan((plan) => {
+      const breakdown = calculateYearPlanBreakdown(plan);
+      const periodNetMo =
+        breakdown.byPeriodId[targetPeriodId]?.monthlyNetSalary ??
+        breakdown.monthly.netSalaryTakeHome;
       return {
-        ...period,
-        categories: (period.categories || []).map((c) => ({
-          ...c,
-          monthlyAmount:
-            ((Number(c.monthlyAmount) || 0) * nextMonthlyCap) / curSum,
-        })),
+        ...plan,
+        periods: (plan.periods || []).map((p) =>
+          p.id === targetPeriodId
+            ? {
+                ...p,
+                categories: buildRecommendedCategoriesFromMonthlyNet(
+                  periodNetMo
+                ),
+              }
+            : p
+        ),
       };
     });
   };
@@ -1077,10 +1164,7 @@ export default function App() {
         );
         return { ...p, endMonth };
       });
-      return {
-        ...plan,
-        periods: clampPeriodsToCompensation(nextPeriods, plan.compensation),
-      };
+      return clampPlanToIncome({ ...plan, periods: nextPeriods });
     });
   };
 
@@ -1111,10 +1195,7 @@ export default function App() {
         newId,
         nextName
       );
-      return {
-        ...plan,
-        periods: clampPeriodsToCompensation(split, plan.compensation),
-      };
+      return clampPlanToIncome({ ...plan, periods: split });
     });
     setActivePeriodId(newId);
     setSplitAtMonth(null);
@@ -1129,6 +1210,10 @@ export default function App() {
         const { locked, ...rest } = c;
         return rest;
       });
+      const templateComp = normalizePeriodCompensation(
+        currentPeriod?.compensation,
+        plan.compensation
+      );
       const added = [
         ...(plan.periods || []),
         createPeriod({
@@ -1136,13 +1221,11 @@ export default function App() {
           name: `Period ${(plan.periods || []).length + 1}`,
           startMonth: gap.startMonth,
           endMonth: gap.endMonth,
+          compensation: templateComp,
           categories: templateCats,
         }),
       ];
-      return {
-        ...plan,
-        periods: clampPeriodsToCompensation(added, plan.compensation),
-      };
+      return clampPlanToIncome({ ...plan, periods: added });
     });
     setActivePeriodId(newId);
   };
@@ -1150,13 +1233,12 @@ export default function App() {
   const handleDeletePeriod = (periodId) => {
     if (currentPeriods.length <= 1) return;
     const remaining = currentPeriods.filter((p) => p.id !== periodId);
-    updateCurrentPlan((plan) => ({
-      ...plan,
-      periods: clampPeriodsToCompensation(
-        (plan.periods || []).filter((p) => p.id !== periodId),
-        plan.compensation
-      ),
-    }));
+    updateCurrentPlan((plan) =>
+      clampPlanToIncome({
+        ...plan,
+        periods: (plan.periods || []).filter((p) => p.id !== periodId),
+      })
+    );
     if (currentPeriod.id === periodId && remaining[0]) {
       setActivePeriodId(remaining[0].id);
     }
@@ -1227,10 +1309,7 @@ export default function App() {
       const next = {};
       for (const planId of Object.keys(prev)) {
         const plan = prev[planId];
-        const breakdown = calculateCompensationBreakdown(
-          plan.compensation,
-          getTrackedMonths(plan)
-        );
+        const breakdown = calculateYearPlanBreakdown(plan);
         const planNetBonus = breakdown.yearly.netBonus;
         const planYearlyAmount = Math.round((planNetBonus * pct) / 100);
 
@@ -1278,25 +1357,23 @@ export default function App() {
   };
 
   const handleResetBonusCategories = () => {
-    updateCurrentPlan((plan) => ({
-      ...plan,
-      bonusCategories: buildRecommendedBonusCategories(
-        plan.compensation,
-        getTrackedMonths(plan)
-      ),
-    }));
+    updateCurrentPlan((plan) => {
+      const breakdown = calculateYearPlanBreakdown(plan);
+      return {
+        ...plan,
+        bonusCategories: buildRecommendedBonusCategoriesFromNetBonus(
+          breakdown.yearly.netBonus
+        ),
+      };
+    });
   };
 
   // Sync active period's salary categories to every period of all other years
-  // (leaves sibling periods in the current year untouched so custom splits stay distinct)
+  // (scaled to each target period's own monthly net salary)
   const handleSyncSalaryCategoriesToAllYears = () => {
     const sourcePlan = currentPlan;
     const sourceCategories = currentPeriod.categories || [];
-    const sourceBreakdown = calculateCompensationBreakdown(
-      sourcePlan.compensation,
-      getTrackedMonths(sourcePlan)
-    );
-    const sourceMonthlyNet = sourceBreakdown.monthly.netSalaryTakeHome;
+    const sourceMonthlyNet = monthlyNetSalary;
     const now = Date.now();
 
     setPlans((prev) => {
@@ -1307,29 +1384,28 @@ export default function App() {
           continue;
         }
         const targetPlan = prev[planId];
-        const targetBreakdown = calculateCompensationBreakdown(
-          targetPlan.compensation,
-          getTrackedMonths(targetPlan)
-        );
-        const targetMonthlyNet = targetBreakdown.monthly.netSalaryTakeHome;
-
-        const targetCategories = sourceCategories.map((c) => {
-          const pct =
-            sourceMonthlyNet > 0
-              ? (Number(c.monthlyAmount) || 0) / sourceMonthlyNet
-              : 0;
-          return {
-            ...c,
-            monthlyAmount: Math.round(targetMonthlyNet * pct),
-          };
-        });
+        const targetBreakdown = calculateYearPlanBreakdown(targetPlan);
 
         next[planId] = {
           ...targetPlan,
-          periods: (targetPlan.periods || []).map((period) => ({
-            ...period,
-            categories: targetCategories.map((c) => ({ ...c })),
-          })),
+          periods: (targetPlan.periods || []).map((period) => {
+            const targetPeriodNet =
+              targetBreakdown.byPeriodId[period.id]?.monthlyNetSalary ??
+              targetBreakdown.monthly.netSalaryTakeHome;
+            return {
+              ...period,
+              categories: sourceCategories.map((c) => {
+                const pct =
+                  sourceMonthlyNet > 0
+                    ? (Number(c.monthlyAmount) || 0) / sourceMonthlyNet
+                    : 0;
+                return {
+                  ...c,
+                  monthlyAmount: Math.round(targetPeriodNet * pct),
+                };
+              }),
+            };
+          }),
           updatedAt: now,
         };
       }
@@ -1343,11 +1419,7 @@ export default function App() {
   // Sync active year bonus categories across all other existing years
   const handleSyncBonusCategoriesToAllYears = () => {
     const sourcePlan = currentPlan;
-    const sourceBreakdown = calculateCompensationBreakdown(
-      sourcePlan.compensation,
-      getTrackedMonths(sourcePlan)
-    );
-    const sourceNetBonus = sourceBreakdown.yearly.netBonus;
+    const sourceNetBonus = yearlyNetBonus;
     const now = Date.now();
 
     setPlans((prev) => {
@@ -1358,10 +1430,7 @@ export default function App() {
           continue;
         }
         const targetPlan = prev[planId];
-        const targetBreakdown = calculateCompensationBreakdown(
-          targetPlan.compensation,
-          getTrackedMonths(targetPlan)
-        );
+        const targetBreakdown = calculateYearPlanBreakdown(targetPlan);
         const targetNetBonus = targetBreakdown.yearly.netBonus;
 
         const targetBonusCategories = (
@@ -1406,24 +1475,33 @@ export default function App() {
       plans[lastEditedPlanId] ||
       currentPlan;
 
+    // Use the latest period in the source year as the pay & budget blueprint
+    const sourcePeriods = sortPeriods(mostRecentlyEditedPlan.periods || []);
+    const blueprintPeriod =
+      sourcePeriods[sourcePeriods.length - 1] || currentPeriod;
+    const blueprintPeriodComp = normalizePeriodCompensation(
+      blueprintPeriod?.compensation,
+      mostRecentlyEditedPlan.compensation
+    );
+    const filingStatus =
+      mostRecentlyEditedPlan.compensation?.filingStatus ||
+      currentPlan.compensation?.filingStatus ||
+      'single';
+
     const baseComp = {
-      ...(mostRecentlyEditedPlan.compensation || currentPlan.compensation),
+      ...blueprintPeriodComp,
+      filingStatus,
     };
+
     const newBreakdown = calculateCompensationBreakdown(baseComp, 12);
     const newMonthlyNet = newBreakdown.monthly.netSalaryTakeHome;
     const newNetBonus = newBreakdown.yearly.netBonus;
 
-    const sourceBreakdown = calculateCompensationBreakdown(
-      mostRecentlyEditedPlan.compensation,
-      getTrackedMonths(mostRecentlyEditedPlan)
-    );
-    const sourceMonthlyNet = sourceBreakdown.monthly.netSalaryTakeHome;
+    const sourceBreakdown = calculateYearPlanBreakdown(mostRecentlyEditedPlan);
+    const sourceMonthlyNet =
+      sourceBreakdown.byPeriodId[blueprintPeriod?.id]?.monthlyNetSalary ??
+      sourceBreakdown.monthly.netSalaryTakeHome;
     const sourceNetBonus = sourceBreakdown.yearly.netBonus;
-
-    // Use the latest period in the source year as the blueprint for the new full year
-    const sourcePeriods = sortPeriods(mostRecentlyEditedPlan.periods || []);
-    const blueprintPeriod =
-      sourcePeriods[sourcePeriods.length - 1] || currentPeriod;
 
     const scaledCategories = (blueprintPeriod?.categories || []).map((c) => {
       const pct =
@@ -1456,7 +1534,13 @@ export default function App() {
         id: newId,
         year: nextYear,
         compensation: baseComp,
-        periods: [createFullYearPeriod(scaledCategories, newPeriodId)],
+        periods: [
+          createFullYearPeriod(
+            scaledCategories,
+            newPeriodId,
+            blueprintPeriodComp
+          ),
+        ],
         bonusCategories: scaledBonusCategories,
         updatedAt: now,
       },
@@ -1552,7 +1636,7 @@ export default function App() {
       }
     });
 
-    if (isStockLiquidatable && yearlyNetStock > 0) {
+    if (yearlyNetStock > 0) {
       mergedMap.set('__liquidatable_stock__', {
         id: 'combined-liquid-stock',
         name: 'Stock / Equity (Liquidatable)',
@@ -1566,12 +1650,7 @@ export default function App() {
     }
 
     return Array.from(mergedMap.values());
-  }, [
-    aggregatedSalaryCategories,
-    bonusCategories,
-    isStockLiquidatable,
-    yearlyNetStock,
-  ]);
+  }, [aggregatedSalaryCategories, bonusCategories, yearlyNetStock]);
 
   const combinedPieItems = combinedBreakdownItems.map((item) => ({
     id: item.id,
@@ -1613,25 +1692,21 @@ export default function App() {
     const categoryTotalsMap = new Map();
 
     const perYearRows = selectedPlans.map((plan) => {
-      const yrTrackedMonths = getTrackedMonths(plan);
+      const breakdown = calculateYearPlanBreakdown(plan);
+      const yrTrackedMonths = breakdown.trackedMonths;
       const yrRangeLabel = getTrackedRangeLabel(plan);
-      const breakdown = calculateCompensationBreakdown(
-        plan.compensation,
-        yrTrackedMonths
-      );
       const yrNetSalary = breakdown.yearly.netSalary;
       const yrNetBonus = breakdown.yearly.netBonus;
       const yrNetStock = breakdown.yearly.netStock;
-      const yrGrossStock = breakdown.yearly.grossStock;
-      const yrStockLiquidatable =
-        plan.compensation?.stockLiquidatable !== false;
+      const yrUnliquidatedStock = breakdown.yearly.unliquidatedStockCurrentPrice;
+      const yrStockLiquidatable = breakdown.yearly.stockLiquidatable !== false;
       const yrNetTotal = breakdown.yearly.netTotalTakeHome;
 
       const bCats = plan.bonusCategories || [];
 
       const yrSalaryAllocated = Math.min(
         yrNetSalary,
-        getYearlySalaryAllocated(plan, breakdown.monthly.netSalaryTakeHome)
+        getYearlySalaryAllocated(plan, breakdown.byPeriodId)
       );
       const yrSalaryLeftover = Math.max(0, yrNetSalary - yrSalaryAllocated);
 
@@ -1648,7 +1723,7 @@ export default function App() {
         .filter(isSavedCategory)
         .reduce((s, c) => s + (Number(c.yearlyAmount) || 0), 0);
 
-      const yrLiquidStock = yrStockLiquidatable ? yrNetStock : 0;
+      const yrLiquidStock = yrNetStock;
       const yrSaved = yrSalarySaved + yrBonusSaved + yrLiquidStock;
       const yrLeftover = yrSalaryLeftover + yrBonusLeftover;
       const yrNetWorth = yrSaved + yrLeftover;
@@ -1659,8 +1734,8 @@ export default function App() {
       totalSalarySaved += yrSalarySaved;
       totalBonusSaved += yrBonusSaved;
       totalLiquidStockSaved += yrLiquidStock;
-      if (!yrStockLiquidatable && yrGrossStock > 0) {
-        totalUnliquidatedStock += yrGrossStock;
+      if (yrUnliquidatedStock > 0) {
+        totalUnliquidatedStock += yrUnliquidatedStock;
       }
       totalLeftover += yrLeftover;
       totalTakeHome += yrNetTotal;
@@ -1740,7 +1815,7 @@ export default function App() {
         yrBonusSaved,
         yrLiquidStock,
         yrStockLiquidatable,
-        yrGrossStock,
+        yrGrossStock: yrUnliquidatedStock,
         yrSaved,
         yrLeftover,
         yrNetWorth,
@@ -2187,6 +2262,10 @@ export default function App() {
                   const selected = period.id === currentPeriod.id;
                   const pLen = periodLength(period);
                   const color = PERIOD_PALETTE[idx % PERIOD_PALETTE.length];
+                  const pComp = normalizePeriodCompensation(
+                    period.compensation,
+                    currentPlan.compensation
+                  );
                   return (
                     <button
                       key={period.id}
@@ -2212,7 +2291,8 @@ export default function App() {
                         }
                       >
                         · {formatPeriodRange(period)} ({pLen}{' '}
-                        {pLen === 1 ? 'mo' : 'mos'})
+                        {pLen === 1 ? 'mo' : 'mos'}) · $
+                        {formatMoney(pComp.salary)}/yr
                       </span>
                     </button>
                   );
@@ -2360,12 +2440,18 @@ export default function App() {
           );
         })()}
 
-        {/* Income Inputs */}
+        {/* Income Inputs (Per-Period Compensation + Year Filing Status) */}
         {!isMultiYear && (
         <div className="bg-white rounded-2xl p-6 shadow-xs border border-slate-200/80 space-y-5">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <h2 className="text-base font-bold text-slate-900">Income</h2>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-bold text-slate-900">
+                Income — {currentPeriod.name || 'Period'}
+              </h2>
+              <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-600">
+                {formatPeriodRange(currentPeriod)} · {activePeriodMonths}{' '}
+                {activePeriodMonths === 1 ? 'mo' : 'mos'}
+              </span>
               <input
                 type="number"
                 min="0"
@@ -2378,31 +2464,101 @@ export default function App() {
                 className="w-20 px-2.5 py-1 text-sm font-bold text-blue-600 bg-blue-50 border border-blue-200 rounded-lg text-center focus:outline-none focus:border-blue-600"
               />
             </div>
-            <div className="inline-flex rounded-xl bg-slate-100 p-1 text-xs font-semibold">
-              <button
-                type="button"
-                onClick={() => handleCompChange('filingStatus', 'single')}
-                className={`px-3 py-1.5 rounded-lg transition cursor-pointer ${
-                  currentPlan.compensation.filingStatus === 'single'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-500 hover:text-slate-800'
-                }`}
-              >
-                Single
-              </button>
-              <button
-                type="button"
-                onClick={() => handleCompChange('filingStatus', 'married')}
-                className={`px-3 py-1.5 rounded-lg transition cursor-pointer ${
-                  currentPlan.compensation.filingStatus === 'married'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-500 hover:text-slate-800'
-                }`}
-              >
-                Married
-              </button>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {activePeriodMonths < 12 && (
+                <div
+                  title="Choose whether Bonus and Stock entered for this period are annual /yr run-rates (prorated to this period's months) or exact dollar amounts received in this period"
+                  className="inline-flex rounded-xl bg-slate-100 p-1 text-xs font-semibold"
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleCompChange('bonusStockProrated', true)
+                    }
+                    className={`px-2.5 py-1.5 rounded-lg transition cursor-pointer ${
+                      isBonusStockProrated
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    Bonus/Stock: /Yr Rate
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleCompChange('bonusStockProrated', false)
+                    }
+                    className={`px-2.5 py-1.5 rounded-lg transition cursor-pointer ${
+                      !isBonusStockProrated
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    Exact Period $
+                  </button>
+                </div>
+              )}
+
+              <div className="inline-flex rounded-xl bg-slate-100 p-1 text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => handleCompChange('filingStatus', 'single')}
+                  className={`px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                    taxBreakdown.filingStatus === 'single'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  Single
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleCompChange('filingStatus', 'married')}
+                  className={`px-3 py-1.5 rounded-lg transition cursor-pointer ${
+                    taxBreakdown.filingStatus === 'married'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  Married
+                </button>
+              </div>
             </div>
           </div>
+
+          {hasMultiplePeriods && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                Editing Pay For:
+              </span>
+              {currentPeriods.map((p) => {
+                const selected = p.id === currentPeriod.id;
+                const pComp = normalizePeriodCompensation(
+                  p.compensation,
+                  currentPlan.compensation
+                );
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => {
+                      setActivePeriodId(p.id);
+                      setSplitAtMonth(null);
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                      selected
+                        ? 'bg-blue-600 text-white shadow-xs'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    {p.name || 'Unnamed'} ({formatPeriodRange(p)}) · $
+                    {formatMoney(pComp.salary)}/yr
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
@@ -2412,53 +2568,72 @@ export default function App() {
               <EditableNumberInput
                 prefix="$"
                 step="1000"
-                value={currentPlan.compensation.salary}
+                value={activePeriodComp.salary}
                 onChange={(val) => handleCompChange('salary', val)}
               />
-              {trackedMonths < 12 && (
+              {activePeriodMonths < 12 && (
                 <div className="mt-1 text-[11px] text-blue-700 font-medium">
-                  Prorated ({trackedMonths} {trackedMonths === 1 ? 'mo' : 'mos'}): $
-                  {formatMoney(taxBreakdown.yearly.grossSalary)} gross earned
+                  This period ({activePeriodMonths}{' '}
+                  {activePeriodMonths === 1 ? 'mo' : 'mos'}): $
+                  {formatMoney(activePeriodTax?.grossSalary || 0)} gross
                 </div>
               )}
             </div>
 
             <div>
               <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
-                Bonus / Yr
+                {activePeriodMonths < 12 && !isBonusStockProrated
+                  ? 'Bonus (This Period)'
+                  : 'Bonus / Yr'}
               </label>
               <EditableNumberInput
                 prefix="$"
                 step="1000"
-                value={currentPlan.compensation.bonus}
+                value={activePeriodComp.bonus}
                 onChange={(val) => handleCompChange('bonus', val)}
               />
+              {activePeriodMonths < 12 && (
+                <div className="mt-1 text-[11px] text-slate-500 font-medium">
+                  {isBonusStockProrated
+                    ? `Prorated (${activePeriodMonths} ${
+                        activePeriodMonths === 1 ? 'mo' : 'mos'
+                      }): $${formatMoney(activePeriodTax?.grossBonus || 0)} gross`
+                    : 'Exact bonus paid in this period'}
+                </div>
+              )}
             </div>
 
             <div>
               <div className="flex items-center justify-between gap-2 mb-1.5">
                 <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500">
-                  {isStockLiquidatable
-                    ? 'Stock Options / Yr'
-                    : 'Stock (Current Price) / Yr'}
+                  {isPeriodStockLiquidatable
+                    ? activePeriodMonths < 12 && !isBonusStockProrated
+                      ? 'Stock (This Period)'
+                      : 'Stock Options / Yr'
+                    : activePeriodMonths < 12 && !isBonusStockProrated
+                      ? 'Stock (Current Price)'
+                      : 'Stock (Current Price) / Yr'}
                 </label>
                 <button
                   type="button"
                   onClick={() =>
-                    handleCompChange('stockLiquidatable', !isStockLiquidatable)
+                    handleCompChange(
+                      'stockLiquidatable',
+                      !isPeriodStockLiquidatable
+                    )
                   }
                   title={
-                    isStockLiquidatable
-                      ? 'Stock can be liquidated: included in Saved, Net Worth & Total Take-Home'
-                      : 'Stock cannot be liquidated: tracked at current price only, excluded from Saved & Net Worth'
+                    isPeriodStockLiquidatable
+                      ? 'Stock in this period can be liquidated: included in Saved, Net Worth & Total Take-Home'
+                      : 'Stock in this period cannot be liquidated: tracked at current price only, excluded from Saved & Net Worth'
                   }
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold transition cursor-pointer border ${
-                    isStockLiquidatable
+                    isPeriodStockLiquidatable
                       ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
                       : 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'
                   }`}
                 >
-                  {isStockLiquidatable ? (
+                  {isPeriodStockLiquidatable ? (
                     <>
                       <Unlock className="w-3 h-3" />
                       <span>Liquidatable</span>
@@ -2474,14 +2649,24 @@ export default function App() {
               <EditableNumberInput
                 prefix="$"
                 step="1000"
-                value={currentPlan.compensation.stockOptions}
+                value={activePeriodComp.stockOptions}
                 onChange={(val) => handleCompChange('stockOptions', val)}
               />
-              {!isStockLiquidatable && grossStock > 0 && (
+              {!isPeriodStockLiquidatable &&
+              (activePeriodTax?.grossStock || 0) > 0 ? (
                 <div className="mt-1 text-[11px] text-amber-700 font-medium">
                   Current price only — not added to Total Net Worth or Saved
                 </div>
-              )}
+              ) : activePeriodMonths < 12 &&
+                (activePeriodTax?.grossStock || 0) > 0 ? (
+                <div className="mt-1 text-[11px] text-slate-500 font-medium">
+                  {isBonusStockProrated
+                    ? `Prorated (${activePeriodMonths} ${
+                        activePeriodMonths === 1 ? 'mo' : 'mos'
+                      }): $${formatMoney(activePeriodTax?.grossStock || 0)} gross`
+                    : 'Exact stock vested in this period'}
+                </div>
+              ) : null}
             </div>
           </div>
 
@@ -2489,10 +2674,19 @@ export default function App() {
           <div className="bg-slate-900 text-white rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
             <div className="flex flex-wrap items-center gap-6">
               <div>
-                <div className="text-xs text-slate-400">Monthly Salary</div>
+                <div className="text-xs text-slate-400">
+                  {hasMultiplePeriods
+                    ? `Monthly Salary (${currentPeriod.name || 'Period'})`
+                    : 'Monthly Salary'}
+                </div>
                 <div className="text-xl font-bold text-white">
                   ${formatMoney(monthlyNetSalary)}/mo
                 </div>
+                {hasMultiplePeriods && (
+                  <div className="text-[11px] text-slate-400">
+                    ${formatMoney(yearlyNetSalary)}/yr across {trackedMonths} mo
+                  </div>
+                )}
               </div>
 
               <div className="h-8 w-px bg-slate-700 hidden sm:block" />
@@ -2502,24 +2696,40 @@ export default function App() {
                 <div className="text-xl font-bold text-amber-400">
                   ${formatMoney(yearlyNetBonus)}/yr
                 </div>
+                {hasMultiplePeriods && (
+                  <div className="text-[11px] text-slate-400">
+                    This period: ${formatMoney(activePeriodTax?.netBonus || 0)}
+                  </div>
+                )}
               </div>
 
               <div className="h-8 w-px bg-slate-700 hidden sm:block" />
 
               <div>
                 <div className="text-xs text-slate-400">
-                  {isStockLiquidatable
+                  {hasLiquidatableStock || isStockLiquidatable
                     ? 'Net Stock (Liquidatable)'
                     : 'Stock (Current Price)'}
                 </div>
-                {isStockLiquidatable ? (
-                  <div className="text-xl font-bold text-indigo-400">
-                    ${formatMoney(yearlyNetStock)}/yr
+                {hasLiquidatableStock || isStockLiquidatable ? (
+                  <div>
+                    <div className="text-xl font-bold text-indigo-400">
+                      ${formatMoney(yearlyNetStock)}/yr
+                    </div>
+                    {hasMultiplePeriods && (
+                      <div className="text-[11px] text-slate-400">
+                        This period: $
+                        {formatMoney(activePeriodTax?.netStock || 0)}
+                        {hasUnliquidatedStock
+                          ? ` • +$${formatMoney(unliquidatedStockGross)} unliq.`
+                          : ''}
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="flex items-baseline gap-1.5">
                     <span className="text-xl font-bold text-slate-400">
-                      ${formatMoney(grossStock)}
+                      ${formatMoney(unliquidatedStockGross)}
                     </span>
                     <span className="text-[11px] font-semibold text-amber-400/90">
                       (Unliquidated • Excluded)
@@ -2884,7 +3094,7 @@ export default function App() {
                                 </span>
                               </>
                             )}
-                            {!row.yrStockLiquidatable && row.yrGrossStock > 0 && (
+                            {row.yrGrossStock > 0 && (
                               <>
                                 <span>•</span>
                                 <span className="text-amber-700">
@@ -3587,9 +3797,7 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() =>
-                    handleCompChange('stockLiquidatable', !isStockLiquidatable)
-                  }
+                  onClick={handleToggleYearStockLiquidatable}
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition cursor-pointer border ${
                     isStockLiquidatable
                       ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
@@ -3600,6 +3808,11 @@ export default function App() {
                     <>
                       <Unlock className="w-3.5 h-3.5" />
                       <span>Stock: Liquidatable (Included in Total & Saved)</span>
+                    </>
+                  ) : hasLiquidatableStock && hasUnliquidatedStock ? (
+                    <>
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>Stock: Mixed Across Periods (Click to Liquidate All)</span>
                     </>
                   ) : (
                     <>
@@ -3624,7 +3837,9 @@ export default function App() {
                   ${formatMoney(yearlyNetSalary)}/yr
                 </div>
                 <div className="text-xs text-slate-400 mt-0.5">
-                  ${formatMoney(monthlyNetSalary)}/mo net take-home
+                  {hasMultiplePeriods ? '~' : ''}$
+                  {formatMoney(avgMonthlyNetSalary)}/mo net take-home
+                  {hasMultiplePeriods ? ' avg' : ''}
                 </div>
               </div>
 
@@ -3636,7 +3851,7 @@ export default function App() {
                   ${formatMoney(yearlyNetBonus)}/yr
                 </div>
                 <div className="text-xs text-slate-400 mt-0.5">
-                  ${formatMoney(currentPlan.compensation.bonus)} gross bonus
+                  ${formatMoney(taxBreakdown.yearly.grossBonus)} gross bonus
                 </div>
               </div>
 
@@ -3652,16 +3867,24 @@ export default function App() {
                         : 'bg-amber-500/20 text-amber-300'
                     }`}
                   >
-                    {isStockLiquidatable ? 'Liquidatable' : 'Not Liquidatable'}
+                    {isStockLiquidatable
+                      ? 'Liquidatable'
+                      : hasLiquidatableStock && hasUnliquidatedStock
+                        ? 'Mixed'
+                        : 'Not Liquidatable'}
                   </span>
                 </div>
-                {isStockLiquidatable ? (
+                {hasLiquidatableStock || isStockLiquidatable ? (
                   <>
                     <div className="text-lg font-bold text-indigo-300 mt-0.5">
                       ${formatMoney(yearlyNetStock)}/yr
                     </div>
                     <div className="text-xs text-slate-400 mt-0.5">
-                      ${formatMoney(grossStock)} gross • Added to Saved & Net Worth
+                      ${formatMoney(taxBreakdown.yearly.grossLiquidStock)} gross
+                      liquidatable
+                      {hasUnliquidatedStock
+                        ? ` • +$${formatMoney(unliquidatedStockGross)} unliq. excluded`
+                        : ' • Added to Saved & Net Worth'}
                     </div>
                   </>
                 ) : (
@@ -3669,7 +3892,7 @@ export default function App() {
                     <div className="text-lg font-bold text-slate-400 mt-0.5">
                       $0 included{' '}
                       <span className="text-xs font-normal text-amber-300">
-                        (${formatMoney(grossStock)} current price)
+                        (${formatMoney(unliquidatedStockGross)} current price)
                       </span>
                     </div>
                     <div className="text-xs text-amber-400/90 mt-0.5">
@@ -3690,7 +3913,7 @@ export default function App() {
                   ${formatMoney(yearlyNetTotal)}
                 </div>
                 <div className="text-[11px] text-slate-500 mt-1">
-                  Monthly + Bonus{isStockLiquidatable ? ' + Stock' : ''}
+                  Salary + Bonus{yearlyNetStock > 0 ? ' + Stock' : ''}
                 </div>
               </div>
 
@@ -3716,7 +3939,7 @@ export default function App() {
                 <div className="text-[11px] text-violet-600 mt-1">
                   Sal ${formatMoney(yearlySalarySaved)} + Bon $
                   {formatMoney(yearlyBonusSaved)}
-                  {isStockLiquidatable && yearlyNetStock > 0
+                  {yearlyNetStock > 0
                     ? ` + Stk $${formatMoney(yearlyNetStock)}`
                     : ''}
                 </div>
@@ -3744,9 +3967,7 @@ export default function App() {
                 </div>
                 <div className="text-[11px] text-blue-700 mt-1">
                   Saved + Leftover
-                  {!isStockLiquidatable && grossStock > 0
-                    ? ' (Excl. unliquidated stock)'
-                    : ''}
+                  {hasUnliquidatedStock ? ' (Excl. unliquidated stock)' : ''}
                 </div>
               </div>
             </div>
@@ -3833,7 +4054,7 @@ export default function App() {
                 );
               })}
 
-              {!isStockLiquidatable && grossStock > 0 && (
+              {hasUnliquidatedStock && unliquidatedStockGross > 0 && (
                 <div className="p-3.5 rounded-xl bg-amber-50/60 border border-amber-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="flex items-center gap-3">
                     <span className="w-3.5 h-3.5 rounded-full shrink-0 bg-amber-400" />
@@ -3847,18 +4068,17 @@ export default function App() {
                         </span>
                       </div>
                       <div className="text-xs text-amber-800/80 mt-0.5">
-                        Tracked at current price (${formatMoney(grossStock)} gross
-                        {potentialNetStock > 0
-                          ? ` • ~$${formatMoney(potentialNetStock)} est. net if liquidated`
-                          : ''}
-                        ) — not counted toward liquid take-home, savings, or year net worth
+                        Tracked at current price ($
+                        {formatMoney(unliquidatedStockGross)} gross) — not
+                        counted toward liquid take-home, savings, or year net
+                        worth
                       </div>
                     </div>
                   </div>
 
                   <div className="text-right">
                     <div className="text-base font-bold text-amber-900">
-                      ${formatMoney(grossStock)} (Current Price)
+                      ${formatMoney(unliquidatedStockGross)} (Current Price)
                     </div>
                     <div className="text-xs font-medium text-amber-700">
                       $0 added to yearly total
