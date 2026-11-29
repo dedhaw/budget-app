@@ -58,6 +58,14 @@ import {
 } from './utils/periods.js';
 
 const STORAGE_KEY = 'wa_budget_yearly_plans_v1';
+const PERIOD_PALETTE = [
+  '#2563eb', // blue-600
+  '#7c3aed', // violet-600
+  '#0d9488', // teal-600
+  '#ea580c', // orange-600
+  '#db2777', // pink-600
+  '#4f46e5', // indigo-600
+];
 
 function formatMoney(value) {
   const num = Math.max(0, Math.round(Number(value) || 0));
@@ -682,6 +690,12 @@ export default function App() {
   const activeCategories = currentPeriod.categories || [];
   const activePeriodMonths = periodLength(currentPeriod);
   const hasMultiplePeriods = currentPeriods.length > 1;
+  const activePeriodIdx = Math.max(
+    0,
+    currentPeriods.findIndex((p) => p.id === currentPeriod.id)
+  );
+  const activePeriodColor =
+    PERIOD_PALETTE[activePeriodIdx % PERIOD_PALETTE.length];
   const activePeriodComp = normalizePeriodCompensation(
     currentPeriod.compensation,
     currentPlan.compensation
@@ -1199,6 +1213,7 @@ export default function App() {
     });
     setActivePeriodId(newId);
     setSplitAtMonth(null);
+    setActiveTab('monthly');
   };
 
   const handleAddPeriod = () => {
@@ -1228,6 +1243,15 @@ export default function App() {
       return clampPlanToIncome({ ...plan, periods: added });
     });
     setActivePeriodId(newId);
+    setActiveTab('monthly');
+  };
+
+  const handleFocusPeriod = (periodId) => {
+    setActivePeriodId(periodId);
+    setSplitAtMonth(null);
+    if (hasMultiplePeriods && activeTab === 'yearly') {
+      setActiveTab('monthly');
+    }
   };
 
   const handleDeletePeriod = (periodId) => {
@@ -2125,14 +2149,7 @@ export default function App() {
 
         {/* Budget Periods Section */}
         {!isMultiYear && (() => {
-          const PERIOD_PALETTE = [
-            '#2563eb', // blue-600
-            '#7c3aed', // violet-600
-            '#0d9488', // teal-600
-            '#ea580c', // orange-600
-            '#db2777', // pink-600
-            '#4f46e5', // indigo-600
-          ];
+          const isYearSummaryFocused = !isMonthly && hasMultiplePeriods;
           const activeBounds = getAvailableRange(
             currentPeriods,
             currentPeriod.id
@@ -2202,7 +2219,10 @@ export default function App() {
                     (p) => monthNum >= p.startMonth && monthNum <= p.endMonth
                   );
                   const owner = pIdx >= 0 ? currentPeriods[pIdx] : null;
-                  const isSelected = owner && owner.id === currentPeriod.id;
+                  const isSelected =
+                    owner &&
+                    owner.id === currentPeriod.id &&
+                    !isYearSummaryFocused;
                   const color =
                     pIdx >= 0
                       ? PERIOD_PALETTE[pIdx % PERIOD_PALETTE.length]
@@ -2229,11 +2249,8 @@ export default function App() {
                     <button
                       key={label}
                       type="button"
-                      onClick={() => {
-                        setActivePeriodId(owner.id);
-                        setSplitAtMonth(null);
-                      }}
-                      title={`${label}: ${owner.name} (${formatPeriodRange(owner)})`}
+                      onClick={() => handleFocusPeriod(owner.id)}
+                      title={`Click to focus ${owner.name} (${formatPeriodRange(owner)})`}
                       style={{
                         backgroundColor: isSelected ? color : `${color}18`,
                         borderColor: isSelected ? color : `${color}55`,
@@ -2259,7 +2276,8 @@ export default function App() {
               {/* Period Selector Chips */}
               <div className="flex flex-wrap items-center gap-2">
                 {currentPeriods.map((period, idx) => {
-                  const selected = period.id === currentPeriod.id;
+                  const selected =
+                    period.id === currentPeriod.id && !isYearSummaryFocused;
                   const pLen = periodLength(period);
                   const color = PERIOD_PALETTE[idx % PERIOD_PALETTE.length];
                   const pComp = normalizePeriodCompensation(
@@ -2270,10 +2288,7 @@ export default function App() {
                     <button
                       key={period.id}
                       type="button"
-                      onClick={() => {
-                        setActivePeriodId(period.id);
-                        setSplitAtMonth(null);
-                      }}
+                      onClick={() => handleFocusPeriod(period.id)}
                       className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
                         selected
                           ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
@@ -2297,9 +2312,36 @@ export default function App() {
                     </button>
                   );
                 })}
+
+                {hasMultiplePeriods && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('yearly')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                      isYearSummaryFocused
+                        ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                        : 'bg-blue-50/70 text-blue-700 border-blue-200 hover:bg-blue-100'
+                    }`}
+                  >
+                    <span>
+                      All Periods Summary ({trackedMonths}{' '}
+                      {trackedMonths === 1 ? 'mo' : 'mos'})
+                    </span>
+                  </button>
+                )}
               </div>
 
               {/* Active Period Controls */}
+              {isYearSummaryFocused ? (
+                <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200/80 text-xs text-blue-900">
+                  Viewing combined summary across all{' '}
+                  <span className="font-bold">
+                    {currentPeriods.length} periods
+                  </span>
+                  . Click any period chip or month block above to focus its
+                  income and budget.
+                </div>
+              ) : (
               <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2.5">
                   <input
@@ -2428,6 +2470,7 @@ export default function App() {
                   )}
                 </div>
               </div>
+              )}
 
               {untrackedMonths.length > 0 && (
                 <div className="text-xs text-amber-800 bg-amber-50/70 border border-amber-200/80 rounded-xl px-3.5 py-2">
@@ -2440,18 +2483,37 @@ export default function App() {
           );
         })()}
 
-        {/* Income Inputs (Per-Period Compensation + Year Filing Status) */}
+        {/* Income Inputs (Driven Automatically by Top Period Selection) */}
         {!isMultiYear && (
         <div className="bg-white rounded-2xl p-6 shadow-xs border border-slate-200/80 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-base font-bold text-slate-900">
-                Income — {currentPeriod.name || 'Period'}
-              </h2>
-              <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-600">
-                {formatPeriodRange(currentPeriod)} · {activePeriodMonths}{' '}
-                {activePeriodMonths === 1 ? 'mo' : 'mos'}
-              </span>
+              <h2 className="text-base font-bold text-slate-900">Income</h2>
+              {!isMonthly && hasMultiplePeriods ? (
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-200">
+                  All Periods Combined · {getTrackedRangeLabel(currentPlan)} (
+                  {trackedMonths} {trackedMonths === 1 ? 'mo' : 'mos'})
+                </span>
+              ) : (
+                <span
+                  style={{
+                    backgroundColor: `${activePeriodColor}15`,
+                    borderColor: `${activePeriodColor}45`,
+                    color: activePeriodColor,
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border"
+                >
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: activePeriodColor }}
+                  />
+                  <span>
+                    {currentPeriod.name || 'Period'} ·{' '}
+                    {formatPeriodRange(currentPeriod)} ({activePeriodMonths}{' '}
+                    {activePeriodMonths === 1 ? 'mo' : 'mos'})
+                  </span>
+                </span>
+              )}
               <input
                 type="number"
                 min="0"
@@ -2466,7 +2528,7 @@ export default function App() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {activePeriodMonths < 12 && (
+              {(isMonthly || !hasMultiplePeriods) && activePeriodMonths < 12 && (
                 <div
                   title="Choose whether Bonus and Stock entered for this period are annual /yr run-rates (prorated to this period's months) or exact dollar amounts received in this period"
                   className="inline-flex rounded-xl bg-slate-100 p-1 text-xs font-semibold"
@@ -2527,148 +2589,160 @@ export default function App() {
             </div>
           </div>
 
-          {hasMultiplePeriods && (
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                Editing Pay For:
-              </span>
-              {currentPeriods.map((p) => {
-                const selected = p.id === currentPeriod.id;
-                const pComp = normalizePeriodCompensation(
-                  p.compensation,
-                  currentPlan.compensation
-                );
+          {!isMonthly && hasMultiplePeriods ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {currentPeriods.map((p, idx) => {
+                const pTax = taxBreakdown.byPeriodId[p.id];
+                const pLen = periodLength(p);
+                const color = PERIOD_PALETTE[idx % PERIOD_PALETTE.length];
                 return (
                   <button
                     key={p.id}
                     type="button"
-                    onClick={() => {
-                      setActivePeriodId(p.id);
-                      setSplitAtMonth(null);
-                    }}
-                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
-                      selected
-                        ? 'bg-blue-600 text-white shadow-xs'
-                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                    }`}
+                    onClick={() => handleFocusPeriod(p.id)}
+                    title="Click to focus and edit this period's income and budget"
+                    className="text-left p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 hover:border-blue-400 transition cursor-pointer space-y-1"
                   >
-                    {p.name || 'Unnamed'} ({formatPeriodRange(p)}) · $
-                    {formatMoney(pComp.salary)}/yr
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-2 font-bold text-sm text-slate-900">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: color }}
+                        />
+                        {p.name || 'Unnamed'} ({formatPeriodRange(p)} · {pLen}{' '}
+                        {pLen === 1 ? 'mo' : 'mos'})
+                      </span>
+                      <span className="text-xs font-bold text-blue-600">
+                        Edit →
+                      </span>
+                    </div>
+                    <div className="text-xs text-slate-600">
+                      Salary: ${formatMoney(pTax?.annualSalaryRate || 0)}/yr ($
+                      {formatMoney(pTax?.monthlyNetSalary || 0)}/mo net)
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      Period Gross: ${formatMoney(pTax?.grossSalary || 0)} sal •
+                      ${formatMoney(pTax?.grossBonus || 0)} bon • $
+                      {formatMoney(pTax?.grossStock || 0)} stk
+                    </div>
                   </button>
                 );
               })}
             </div>
-          )}
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div>
-              <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
-                Salary / Yr (Annual Rate)
-              </label>
-              <EditableNumberInput
-                prefix="$"
-                step="1000"
-                value={activePeriodComp.salary}
-                onChange={(val) => handleCompChange('salary', val)}
-              />
-              {activePeriodMonths < 12 && (
-                <div className="mt-1 text-[11px] text-blue-700 font-medium">
-                  This period ({activePeriodMonths}{' '}
-                  {activePeriodMonths === 1 ? 'mo' : 'mos'}): $
-                  {formatMoney(activePeriodTax?.grossSalary || 0)} gross
-                </div>
-              )}
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
-                {activePeriodMonths < 12 && !isBonusStockProrated
-                  ? 'Bonus (This Period)'
-                  : 'Bonus / Yr'}
-              </label>
-              <EditableNumberInput
-                prefix="$"
-                step="1000"
-                value={activePeriodComp.bonus}
-                onChange={(val) => handleCompChange('bonus', val)}
-              />
-              {activePeriodMonths < 12 && (
-                <div className="mt-1 text-[11px] text-slate-500 font-medium">
-                  {isBonusStockProrated
-                    ? `Prorated (${activePeriodMonths} ${
-                        activePeriodMonths === 1 ? 'mo' : 'mos'
-                      }): $${formatMoney(activePeriodTax?.grossBonus || 0)} gross`
-                    : 'Exact bonus paid in this period'}
-                </div>
-              )}
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between gap-2 mb-1.5">
-                <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500">
-                  {isPeriodStockLiquidatable
-                    ? activePeriodMonths < 12 && !isBonusStockProrated
-                      ? 'Stock (This Period)'
-                      : 'Stock Options / Yr'
-                    : activePeriodMonths < 12 && !isBonusStockProrated
-                      ? 'Stock (Current Price)'
-                      : 'Stock (Current Price) / Yr'}
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
+                  Salary / Yr (Annual Rate)
                 </label>
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleCompChange(
-                      'stockLiquidatable',
-                      !isPeriodStockLiquidatable
-                    )
-                  }
-                  title={
-                    isPeriodStockLiquidatable
-                      ? 'Stock in this period can be liquidated: included in Saved, Net Worth & Total Take-Home'
-                      : 'Stock in this period cannot be liquidated: tracked at current price only, excluded from Saved & Net Worth'
-                  }
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold transition cursor-pointer border ${
-                    isPeriodStockLiquidatable
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-                      : 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'
-                  }`}
-                >
-                  {isPeriodStockLiquidatable ? (
-                    <>
-                      <Unlock className="w-3 h-3" />
-                      <span>Liquidatable</span>
-                    </>
-                  ) : (
-                    <>
-                      <Lock className="w-3 h-3" />
-                      <span>Not Liquidatable</span>
-                    </>
-                  )}
-                </button>
+                <EditableNumberInput
+                  key={`${currentPlan.id}-${currentPeriod.id}-salary`}
+                  prefix="$"
+                  step="1000"
+                  value={activePeriodComp.salary}
+                  onChange={(val) => handleCompChange('salary', val)}
+                />
+                {activePeriodMonths < 12 && (
+                  <div className="mt-1 text-[11px] text-blue-700 font-medium">
+                    This period ({activePeriodMonths}{' '}
+                    {activePeriodMonths === 1 ? 'mo' : 'mos'}): $
+                    {formatMoney(activePeriodTax?.grossSalary || 0)} gross
+                  </div>
+                )}
               </div>
-              <EditableNumberInput
-                prefix="$"
-                step="1000"
-                value={activePeriodComp.stockOptions}
-                onChange={(val) => handleCompChange('stockOptions', val)}
-              />
-              {!isPeriodStockLiquidatable &&
-              (activePeriodTax?.grossStock || 0) > 0 ? (
-                <div className="mt-1 text-[11px] text-amber-700 font-medium">
-                  Current price only — not added to Total Net Worth or Saved
+
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
+                  {activePeriodMonths < 12 && !isBonusStockProrated
+                    ? 'Bonus (This Period)'
+                    : 'Bonus / Yr'}
+                </label>
+                <EditableNumberInput
+                  key={`${currentPlan.id}-${currentPeriod.id}-bonus`}
+                  prefix="$"
+                  step="1000"
+                  value={activePeriodComp.bonus}
+                  onChange={(val) => handleCompChange('bonus', val)}
+                />
+                {activePeriodMonths < 12 && (
+                  <div className="mt-1 text-[11px] text-slate-500 font-medium">
+                    {isBonusStockProrated
+                      ? `Prorated (${activePeriodMonths} ${
+                          activePeriodMonths === 1 ? 'mo' : 'mos'
+                        }): $${formatMoney(activePeriodTax?.grossBonus || 0)} gross`
+                      : 'Exact bonus paid in this period'}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    {isPeriodStockLiquidatable
+                      ? activePeriodMonths < 12 && !isBonusStockProrated
+                        ? 'Stock (This Period)'
+                        : 'Stock Options / Yr'
+                      : activePeriodMonths < 12 && !isBonusStockProrated
+                        ? 'Stock (Current Price)'
+                        : 'Stock (Current Price) / Yr'}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleCompChange(
+                        'stockLiquidatable',
+                        !isPeriodStockLiquidatable
+                      )
+                    }
+                    title={
+                      isPeriodStockLiquidatable
+                        ? 'Stock in this period can be liquidated: included in Saved, Net Worth & Total Take-Home'
+                        : 'Stock in this period cannot be liquidated: tracked at current price only, excluded from Saved & Net Worth'
+                    }
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold transition cursor-pointer border ${
+                      isPeriodStockLiquidatable
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                        : 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'
+                    }`}
+                  >
+                    {isPeriodStockLiquidatable ? (
+                      <>
+                        <Unlock className="w-3 h-3" />
+                        <span>Liquidatable</span>
+                      </>
+                    ) : (
+                      <>
+                        <Lock className="w-3 h-3" />
+                        <span>Not Liquidatable</span>
+                      </>
+                    )}
+                  </button>
                 </div>
-              ) : activePeriodMonths < 12 &&
+                <EditableNumberInput
+                  key={`${currentPlan.id}-${currentPeriod.id}-stock`}
+                  prefix="$"
+                  step="1000"
+                  value={activePeriodComp.stockOptions}
+                  onChange={(val) => handleCompChange('stockOptions', val)}
+                />
+                {!isPeriodStockLiquidatable &&
                 (activePeriodTax?.grossStock || 0) > 0 ? (
-                <div className="mt-1 text-[11px] text-slate-500 font-medium">
-                  {isBonusStockProrated
-                    ? `Prorated (${activePeriodMonths} ${
-                        activePeriodMonths === 1 ? 'mo' : 'mos'
-                      }): $${formatMoney(activePeriodTax?.grossStock || 0)} gross`
-                    : 'Exact stock vested in this period'}
-                </div>
-              ) : null}
+                  <div className="mt-1 text-[11px] text-amber-700 font-medium">
+                    Current price only — not added to Total Net Worth or Saved
+                  </div>
+                ) : activePeriodMonths < 12 &&
+                  (activePeriodTax?.grossStock || 0) > 0 ? (
+                  <div className="mt-1 text-[11px] text-slate-500 font-medium">
+                    {isBonusStockProrated
+                      ? `Prorated (${activePeriodMonths} ${
+                          activePeriodMonths === 1 ? 'mo' : 'mos'
+                        }): $${formatMoney(activePeriodTax?.grossStock || 0)} gross`
+                      : 'Exact stock vested in this period'}
+                  </div>
+                ) : null}
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Take-Home Strip */}
           <div className="bg-slate-900 text-white rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
@@ -3211,25 +3285,39 @@ export default function App() {
           </div>
         )}
 
-        {/* Salary Spending Card */}
+        {/* Salary Spending Card (Driven Automatically by Top Period Selection) */}
         {!isMultiYear && (
         <div className="bg-white rounded-2xl p-6 shadow-xs border border-slate-200/80 space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2.5">
               <h2 className="text-base font-bold text-slate-900">
-                {isMonthly
-                  ? `Monthly Salary Budget — ${currentPeriod.name || 'Period'}`
-                  : 'Yearly Salary Budget'}
+                {isMonthly ? 'Monthly Salary Budget' : 'Yearly Salary Budget'}
               </h2>
-              <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-600">
-                {isMonthly
-                  ? `${formatPeriodRange(currentPeriod)} · ${activePeriodMonths} ${
-                      activePeriodMonths === 1 ? 'mo' : 'mos'
-                    }`
-                  : `${getTrackedRangeLabel(currentPlan)} · ${trackedMonths} ${
-                      trackedMonths === 1 ? 'mo' : 'mos'
-                    }`}
-              </span>
+              {!isMonthly && hasMultiplePeriods ? (
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-200">
+                  All Periods Combined · {getTrackedRangeLabel(currentPlan)} (
+                  {trackedMonths} {trackedMonths === 1 ? 'mo' : 'mos'})
+                </span>
+              ) : (
+                <span
+                  style={{
+                    backgroundColor: `${activePeriodColor}15`,
+                    borderColor: `${activePeriodColor}45`,
+                    color: activePeriodColor,
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border"
+                >
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: activePeriodColor }}
+                  />
+                  <span>
+                    {currentPeriod.name || 'Period'} ·{' '}
+                    {formatPeriodRange(currentPeriod)} ({activePeriodMonths}{' '}
+                    {activePeriodMonths === 1 ? 'mo' : 'mos'})
+                  </span>
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-2">
@@ -3253,7 +3341,7 @@ export default function App() {
                   )}
                 </button>
               )}
-              {isMonthly || !hasMultiplePeriods ? (
+              {(isMonthly || !hasMultiplePeriods) && (
                 <button
                   type="button"
                   onClick={handleResetSalaryCategories}
@@ -3262,45 +3350,9 @@ export default function App() {
                   <RotateCcw className="w-3.5 h-3.5" />
                   Reset
                 </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('monthly')}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 transition cursor-pointer"
-                >
-                  Edit periods in Monthly View
-                </button>
               )}
             </div>
           </div>
-
-          {isMonthly && hasMultiplePeriods && (
-            <div className="flex flex-wrap items-center gap-2 pb-1">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                Editing Period:
-              </span>
-              {currentPeriods.map((p) => {
-                const selected = p.id === currentPeriod.id;
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => {
-                      setActivePeriodId(p.id);
-                      setSplitAtMonth(null);
-                    }}
-                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
-                      selected
-                        ? 'bg-blue-600 text-white shadow-xs'
-                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                    }`}
-                  >
-                    {p.name || 'Unnamed'} ({formatPeriodRange(p)})
-                  </button>
-                );
-              })}
-            </div>
-          )}
 
           <div
             className={`grid grid-cols-1 ${
@@ -3446,7 +3498,7 @@ export default function App() {
 
                   return (
                     <div
-                      key={cat.id}
+                      key={`${currentPlan.id}-${currentPeriod.id}-${cat.id}`}
                       className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
                     >
                       <div className="flex items-center gap-3 min-w-[180px]">
