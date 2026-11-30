@@ -16,6 +16,8 @@ import {
   Check,
   Scissors,
   Calendar,
+  Wallet,
+  PlusCircle,
 } from 'lucide-react';
 import {
   calculateCompensationBreakdown,
@@ -56,8 +58,18 @@ import {
   createFullYearPeriod,
   generatePeriodId,
 } from './utils/periods.js';
+import {
+  ACCOUNT_TYPES,
+  ACCOUNT_TYPE_LABELS,
+  ACCOUNT_TYPE_COLORS,
+  createAccount,
+  normalizeAccounts,
+  totalBalance,
+  generateAccountId,
+} from './utils/accounts.js';
 
 const STORAGE_KEY = 'wa_budget_yearly_plans_v1';
+const ACCOUNTS_STORAGE_KEY = 'wa_budget_accounts_v1';
 const PERIOD_PALETTE = [
   '#2563eb', // blue-600
   '#7c3aed', // violet-600
@@ -365,6 +377,7 @@ function migratePlans(parsed) {
   if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
     const migrated = {};
     for (const key of Object.keys(parsed)) {
+      if (key === 'accounts') continue;
       const rawPlan = parsed[key];
       const isLegacyPlan = rawPlan && Array.isArray(rawPlan.categories);
       const isPeriodPlan = rawPlan && Array.isArray(rawPlan.periods);
@@ -444,16 +457,30 @@ export default function App() {
     };
   });
 
+  const [accounts, setAccountsRaw] = useState(() => {
+    try {
+      const raw = localStorage.getItem(ACCOUNTS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const normalized = normalizeAccounts(parsed);
+        if (normalized.length > 0) return normalized;
+      }
+    } catch (e) {
+      console.error(e);
+    }
+    return [];
+  });
+
   const [history, setHistory] = useState({ past: [], future: [] });
   const lastHistoryPushTimeRef = useRef(0);
-  const plansRef = useRef(plans);
+  const stateRef = useRef({ plans, accounts });
   useEffect(() => {
-    plansRef.current = plans;
-  }, [plans]);
+    stateRef.current = { plans, accounts };
+  }, [plans, accounts]);
 
-  const setPlans = useCallback((updater, options = {}) => {
+  const setState = useCallback((updater, options = {}) => {
     const { recordHistory = true } = options;
-    const prev = plansRef.current;
+    const prev = stateRef.current;
     const next = typeof updater === 'function' ? updater(prev) : updater;
     if (next === prev) return;
 
@@ -472,9 +499,30 @@ export default function App() {
       });
     }
 
-    plansRef.current = next;
-    setPlansRaw(next);
+    stateRef.current = next;
+    setPlansRaw(next.plans);
+    setAccountsRaw(next.accounts);
   }, []);
+
+  const setPlans = useCallback(
+    (updater, options = {}) => {
+      setState((prev) => ({
+        ...prev,
+        plans: typeof updater === 'function' ? updater(prev.plans) : updater,
+      }), options);
+    },
+    [setState]
+  );
+
+  const setAccounts = useCallback(
+    (updater, options = {}) => {
+      setState((prev) => ({
+        ...prev,
+        accounts: typeof updater === 'function' ? updater(prev.accounts) : updater,
+      }), options);
+    },
+    [setState]
+  );
 
   const handleUndo = useCallback(() => {
     lastHistoryPushTimeRef.current = 0;
@@ -482,9 +530,10 @@ export default function App() {
       if (h.past.length === 0) return h;
       const previous = h.past[h.past.length - 1];
       const newPast = h.past.slice(0, -1);
-      const current = plansRef.current;
-      plansRef.current = previous;
-      setPlansRaw(previous);
+      const current = stateRef.current;
+      stateRef.current = previous;
+      setPlansRaw(previous.plans);
+      setAccountsRaw(previous.accounts);
       return {
         past: newPast,
         future: [current, ...h.future.slice(0, 99)],
@@ -498,9 +547,10 @@ export default function App() {
       if (h.future.length === 0) return h;
       const next = h.future[0];
       const newFuture = h.future.slice(1);
-      const current = plansRef.current;
-      plansRef.current = next;
-      setPlansRaw(next);
+      const current = stateRef.current;
+      stateRef.current = next;
+      setPlansRaw(next.plans);
+      setAccountsRaw(next.accounts);
       return {
         past: [...h.past.slice(-99), current],
         future: newFuture,
@@ -553,7 +603,7 @@ export default function App() {
   const [syncFeedback, setSyncFeedback] = useState(null); // 'salary' | 'bonus' | null
   const [activePeriodId, setActivePeriodId] = useState(null);
   const [splitAtMonth, setSplitAtMonth] = useState(null);
-  const [activeMainView, setActiveMainView] = useState('planner'); // 'planner' | 'multi-year'
+  const [activeMainView, setActiveMainView] = useState('planner'); // 'planner' | 'multi-year' | 'accounts'
   const [activeTab, setActiveTab] = useState('monthly'); // 'monthly' | 'yearly'
   const [rangeStartPlanId, setRangeStartPlanId] = useState('');
   const [rangeEndPlanId, setRangeEndPlanId] = useState('');
@@ -566,6 +616,13 @@ export default function App() {
   // Add category inputs (Bonus budget in Yearly View)
   const [newBonusCatName, setNewBonusCatName] = useState('');
   const [newBonusCatPercent, setNewBonusCatPercent] = useState('10');
+
+  // Accounts view inputs
+  const [newAccountName, setNewAccountName] = useState('');
+  const [newAccountType, setNewAccountType] = useState('checking');
+  const [newAccountBalance, setNewAccountBalance] = useState('');
+  const [accountAddAmount, setAccountAddAmount] = useState({}); // { [accountId]: string }
+  const [showAccountForm, setShowAccountForm] = useState(false);
 
   // Close export dropdown when clicking outside
   useEffect(() => {
@@ -603,7 +660,7 @@ export default function App() {
           await fetch('/api/budget', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(plans),
+            body: JSON.stringify({ ...plans, accounts }),
           });
           if (isMounted) {
             hasInitializedDiskRef.current = true;
@@ -611,15 +668,29 @@ export default function App() {
           }
         } else if (data && typeof data === 'object') {
           const migrated = migratePlans(data);
+          const diskAccounts = normalizeAccounts(data.accounts);
           if (migrated && Object.keys(migrated).length > 0) {
             if (isMounted) {
-              setPlans(migrated, { recordHistory: false });
+              setState(
+                (prev) => ({
+                  ...prev,
+                  plans: migrated,
+                  accounts: diskAccounts.length > 0 ? diskAccounts : prev.accounts,
+                }),
+                { recordHistory: false }
+              );
               localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated));
               hasInitializedDiskRef.current = true;
               setStorageStatus('synced');
             }
           } else {
             if (isMounted) {
+              if (diskAccounts.length > 0) {
+                setState(
+                  (prev) => ({ ...prev, accounts: diskAccounts }),
+                  { recordHistory: false }
+                );
+              }
               hasInitializedDiskRef.current = true;
               setStorageStatus('synced');
             }
@@ -643,6 +714,7 @@ export default function App() {
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(plans));
+      localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(accounts));
     } catch (e) {
       console.error(e);
     }
@@ -655,7 +727,7 @@ export default function App() {
         const res = await fetch('/api/budget', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(plans),
+          body: JSON.stringify({ ...plans, accounts }),
         });
         if (res.ok) {
           setStorageStatus('synced');
@@ -669,7 +741,7 @@ export default function App() {
     }, 300);
 
     return () => clearTimeout(timer);
-  }, [plans]);
+  }, [plans, accounts]);
 
   const currentPlan = plans[activePlanId] || sortedPlans[0];
   const currentPeriods = useMemo(
@@ -729,6 +801,8 @@ export default function App() {
 
   const isMonthly = activeTab === 'monthly';
   const isMultiYear = activeMainView === 'multi-year';
+  const isAccounts = activeMainView === 'accounts';
+  const isPlanner = !isMultiYear && !isAccounts;
   // In the Yearly View, a single-period year is edited as period totals
   // (monthly x months in the period). Multi-period years are read-only there.
   const yearlyViewMultiplier = activePeriodMonths;
@@ -1695,6 +1769,37 @@ export default function App() {
     }
   };
 
+  const handleAddAccount = ({ name, type, balance }) => {
+    const trimmed = String(name || '').trim();
+    if (!trimmed) return;
+    const account = createAccount({
+      name: trimmed,
+      type,
+      balance: Math.max(0, Number(balance) || 0),
+    });
+    setAccounts((prev) => [...prev, account]);
+  };
+
+  const handleUpdateAccount = (id, patch) => {
+    setAccounts((prev) =>
+      prev.map((a) => (a.id === id ? { ...a, ...patch, updatedAt: Date.now() } : a))
+    );
+  };
+
+  const handleAddMoneyToAccount = (id, amount) => {
+    const amt = Math.max(0, Number(amount) || 0);
+    if (amt <= 0) return;
+    setAccounts((prev) =>
+      prev.map((a) =>
+        a.id === id ? { ...a, balance: Math.max(0, Number(a.balance) || 0) + amt, updatedAt: Date.now() } : a
+      )
+    );
+  };
+
+  const handleDeleteAccount = (id) => {
+    setAccounts((prev) => prev.filter((a) => a.id !== id));
+  };
+
   const aggregatedSalaryCategories = useMemo(
     () => aggregatePlanCategories(currentPlan),
     [currentPlan]
@@ -1987,7 +2092,9 @@ export default function App() {
         {/* Header Bar */}
         <div className="bg-white rounded-2xl p-5 shadow-xs border border-slate-200/80 flex flex-wrap items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-3">
-            <h1 className="text-xl font-bold text-slate-900">Budget Planner</h1>
+            <h1 className="text-xl font-bold text-slate-900">
+              {isAccounts ? 'Accounts' : isMultiYear ? 'Multi-Year Savings' : 'Budget Planner'}
+            </h1>
             {storageStatus === 'synced' && (
               <span
                 title="Data is saved locally on this machine to data/budget-data.json (gitignored)"
@@ -2030,7 +2137,7 @@ export default function App() {
                 type="button"
                 onClick={() => setActiveMainView('planner')}
                 className={`px-3 py-1.5 rounded-lg transition cursor-pointer ${
-                  !isMultiYear
+                  isPlanner
                     ? 'bg-blue-600 text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
@@ -2048,6 +2155,18 @@ export default function App() {
               >
                 Multi-Year Savings ({sortedPlans[0]?.year || '----'}–
                 {sortedPlans[sortedPlans.length - 1]?.year || '----'})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveMainView('accounts')}
+                className={`px-3 py-1.5 rounded-lg transition cursor-pointer inline-flex items-center gap-1.5 ${
+                  isAccounts
+                    ? 'bg-blue-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Wallet className="w-3.5 h-3.5" />
+                Accounts
               </button>
             </div>
 
@@ -2150,6 +2269,7 @@ export default function App() {
         </div>
 
         {/* Scrollable Year Selector Section */}
+        {isPlanner && (
         <div className="bg-white rounded-2xl p-4 shadow-xs border border-slate-200/80 flex items-center gap-3">
           <span className="text-xs font-bold uppercase tracking-wider text-slate-400 shrink-0 pl-1">
             Years
@@ -2180,12 +2300,12 @@ export default function App() {
                     if (isMultiYear) setActiveMainView('planner');
                   }}
                   className={`inline-flex items-center shrink-0 rounded-xl text-sm font-semibold transition cursor-pointer ${
-                    active && !isMultiYear
+                    active && isPlanner
                       ? 'bg-blue-600 text-white shadow-xs'
                       : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                   }`}
                 >
-                  {active && !isMultiYear ? (
+                  {active && isPlanner ? (
                     <div className="inline-flex items-center">
                       <input
                         type="number"
@@ -2233,7 +2353,7 @@ export default function App() {
                         handleDeleteYear(plan.id);
                       }}
                       className={`pr-2.5 pl-0.5 py-2 text-xs cursor-pointer ${
-                        active && !isMultiYear
+                        active && isPlanner
                           ? 'text-blue-200 hover:text-white'
                           : 'text-slate-400 hover:text-red-600'
                       }`}
@@ -2254,9 +2374,10 @@ export default function App() {
             <Plus className="w-4 h-4" /> Year
           </button>
         </div>
+        )}
 
         {/* Budget Periods Section */}
-        {!isMultiYear && (() => {
+        {isPlanner && (() => {
           const isYearSummaryFocused = !isMonthly && hasMultiplePeriods;
           const activeBounds = getAvailableRange(
             currentPeriods,
@@ -2592,7 +2713,7 @@ export default function App() {
         })()}
 
         {/* Income Inputs (Driven Automatically by Top Period Selection) */}
-        {!isMultiYear && (
+        {isPlanner && (
         <div className="bg-white rounded-2xl p-6 shadow-xs border border-slate-200/80 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
@@ -3082,7 +3203,7 @@ export default function App() {
         )}
 
         {/* View Switcher Bar */}
-        {!isMultiYear && (
+        {isPlanner && (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="inline-flex p-1.5 rounded-xl bg-white border border-slate-200 shadow-xs">
             <button
@@ -3109,6 +3230,207 @@ export default function App() {
             </button>
           </div>
         </div>
+        )}
+
+        {/* Accounts View */}
+        {isAccounts && (
+          <div className="space-y-6">
+            {/* Summary card */}
+            <div className="bg-white rounded-2xl p-6 shadow-xs border border-slate-200/80">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">
+                    Total Balance
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {accounts.length} {accounts.length === 1 ? 'account' : 'accounts'}
+                  </p>
+                </div>
+                <div className="text-3xl font-bold text-slate-900">
+                  ${formatMoney(totalBalance(accounts))}
+                </div>
+              </div>
+            </div>
+
+            {/* Add account form */}
+            {showAccountForm ? (
+              <div className="bg-white rounded-2xl p-5 shadow-xs border border-slate-200/80 space-y-4">
+                <h3 className="text-sm font-bold text-slate-900">Add Account</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <input
+                    type="text"
+                    value={newAccountName}
+                    onChange={(e) => setNewAccountName(e.target.value)}
+                    placeholder="Account name (e.g. Checking)"
+                    className="border border-slate-300 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
+                  />
+                  <select
+                    value={newAccountType}
+                    onChange={(e) => setNewAccountType(e.target.value)}
+                    className="border border-slate-300 rounded-xl px-3 py-2 text-sm bg-white focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
+                  >
+                    {ACCOUNT_TYPES.map((t) => (
+                      <option key={t} value={t}>
+                        {ACCOUNT_TYPE_LABELS[t]}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="number"
+                    min="0"
+                    value={newAccountBalance}
+                    onChange={(e) => setNewAccountBalance(e.target.value)}
+                    placeholder="Starting balance"
+                    className="border border-slate-300 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleAddAccount({
+                        name: newAccountName,
+                        type: newAccountType,
+                        balance: newAccountBalance,
+                      });
+                      setNewAccountName('');
+                      setNewAccountBalance('');
+                      setNewAccountType('checking');
+                      setShowAccountForm(false);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold bg-blue-600 text-white hover:bg-blue-700 transition cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Add Account</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowAccountForm(false)}
+                    className="px-4 py-2 rounded-xl text-sm font-semibold text-slate-600 hover:bg-slate-100 transition cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setShowAccountForm(true)}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-2xl border-2 border-dashed border-slate-300 text-sm font-semibold text-slate-600 hover:border-blue-400 hover:text-blue-600 hover:bg-blue-50/50 transition cursor-pointer"
+              >
+                <PlusCircle className="w-4 h-4" />
+                <span>Add Account</span>
+              </button>
+            )}
+
+            {/* Account list */}
+            {accounts.length === 0 ? (
+              <div className="bg-white rounded-2xl p-8 shadow-xs border border-slate-200/80 text-center">
+                <Wallet className="w-10 h-10 text-slate-300 mx-auto mb-3" />
+                <p className="text-sm text-slate-500">
+                  No accounts yet. Add your checking, savings, or investment
+                  accounts to track their balances here.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {accounts.map((account) => (
+                  <div
+                    key={account.id}
+                    className="bg-white rounded-2xl p-5 shadow-xs border border-slate-200/80 space-y-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span
+                          className="w-3 h-3 rounded-full shrink-0"
+                          style={{ backgroundColor: account.color }}
+                        />
+                        <input
+                          type="text"
+                          value={account.name}
+                          onChange={(e) =>
+                            handleUpdateAccount(account.id, { name: e.target.value })
+                          }
+                          aria-label="Account name"
+                          className="text-base font-bold text-slate-900 bg-transparent border-b border-transparent hover:border-slate-200 focus:border-blue-600 focus:outline-none focus:ring-0 px-0.5 py-0.5 min-w-0 w-full"
+                        />
+                        <select
+                          value={account.type}
+                          onChange={(e) =>
+                            handleUpdateAccount(account.id, {
+                              type: e.target.value,
+                              color: ACCOUNT_TYPE_COLORS[e.target.value] || account.color,
+                            })
+                          }
+                          aria-label="Account type"
+                          className="text-xs font-semibold text-slate-600 bg-slate-100 border border-slate-200 rounded-lg px-2 py-1 focus:outline-none focus:border-blue-600 cursor-pointer"
+                        >
+                          {ACCOUNT_TYPES.map((t) => (
+                            <option key={t} value={t}>
+                              {ACCOUNT_TYPE_LABELS[t]}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteAccount(account.id)}
+                        title="Delete account"
+                        aria-label={`Delete ${account.name}`}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 transition cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div className="text-2xl font-bold text-slate-900">
+                          ${formatMoney(account.balance)}
+                        </div>
+                        <EditableNumberInput
+                          value={account.balance}
+                          prefix="$"
+                          onChange={(val) =>
+                            handleUpdateAccount(account.id, { balance: Math.max(0, val) })
+                          }
+                          className="w-40"
+                          step="0.01"
+                        />
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          min="0"
+                          value={accountAddAmount[account.id] || ''}
+                          onChange={(e) =>
+                            setAccountAddAmount((prev) => ({
+                              ...prev,
+                              [account.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="Add $"
+                          aria-label={`Add money to ${account.name}`}
+                          className="w-28 border border-slate-300 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleAddMoneyToAccount(account.id, accountAddAmount[account.id]);
+                            setAccountAddAmount((prev) => ({ ...prev, [account.id]: '' }));
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition cursor-pointer"
+                        >
+                          <Plus className="w-4 h-4" />
+                          <span>Add Money</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         )}
 
         {/* Multi-Year Savings & Investments View */}
@@ -3498,7 +3820,7 @@ export default function App() {
         )}
 
         {/* Salary Spending Card (Monthly = Active Period; Yearly = Total Year Across All Periods) */}
-        {!isMultiYear && (
+        {isPlanner && (
         <div className="bg-white rounded-2xl p-6 shadow-xs border border-slate-200/80 space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2.5">
@@ -3870,7 +4192,7 @@ export default function App() {
         )}
 
         {/* Yearly Bonus Split Section (Shown in Yearly Tab Only) */}
-        {!isMultiYear && !isMonthly && (
+        {isPlanner && !isMonthly && (
           <div className="bg-white rounded-2xl p-6 shadow-xs border border-slate-200/80 space-y-6">
             <div className="flex items-center justify-between">
               <h2 className="text-base font-bold text-slate-900">
@@ -4084,7 +4406,7 @@ export default function App() {
         )}
 
         {/* Yearly Total Combined Section (Monthly + Bonus + Stock, Shown in Yearly Tab Only) */}
-        {!isMultiYear && !isMonthly && (
+        {isPlanner && !isMonthly && (
           <div className="bg-white rounded-2xl p-6 shadow-xs border border-slate-200/80 space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
