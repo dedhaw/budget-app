@@ -115,4 +115,40 @@ describe('csvExport with custom budget periods', () => {
     expect(allCsv).toContain('"Salary: Living at Home (Jan–Apr)"');
     expect(allCsv).toContain('"Salary: Moved Out (May–Dec)"');
   });
+
+  it('preserves cents in salary and bonus category amounts', () => {
+    const plan = {
+      id: 'plan-2026',
+      year: '2026',
+      compensation: {
+        salary: 120000,
+        bonus: 10000,
+        stockOptions: 0,
+        stockLiquidatable: true,
+        filingStatus: 'single',
+      },
+      periods: [
+        createPeriod({
+          id: 'p-1',
+          name: 'Full Year',
+          startMonth: 1,
+          endMonth: 12,
+          categories: [
+            { id: 'subs', name: 'Subscriptions', monthlyAmount: 169.95 },
+          ],
+        }),
+      ],
+      bonusCategories: [
+        { id: 'bonus-fun', name: 'Fun', yearlyAmount: 249.5 },
+      ],
+    };
+
+    const csv = generateYearPlanCsv(plan);
+    expect(csv).toContain('"Subscriptions",169.95,2039.4,');
+    expect(csv).toContain('"Fun",249.5,');
+
+    const allCsv = generateAllYearsCsv({ 'plan-2026': plan });
+    expect(allCsv).toContain('"Subscriptions",169.95,2039.4,');
+    expect(allCsv).toContain('"Fun","-",249.5,');
+  });
 });

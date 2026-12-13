@@ -79,9 +79,22 @@ const PERIOD_PALETTE = [
   '#4f46e5', // indigo-600
 ];
 
+function roundCents(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
 function formatMoney(value) {
   const num = Math.max(0, Math.round(Number(value) || 0));
   return num.toLocaleString('en-US');
+}
+
+function formatMoneyWithCents(value) {
+  const num = Math.max(0, roundCents(value));
+  const hasCents = !Number.isInteger(num);
+  return num.toLocaleString('en-US', {
+    minimumFractionDigits: hasCents ? 2 : 0,
+    maximumFractionDigits: hasCents ? 2 : 0,
+  });
 }
 
 /**
@@ -149,16 +162,24 @@ function EditableNumberInput({
   className = '',
   step = 'any',
   disabled = false,
+  formatCents = false,
 }) {
   const safeValue = Math.max(0, Number(value) || 0);
-  const [localStr, setLocalStr] = useState(String(safeValue));
+  const formatDisplay = (num) => {
+    if (num === 0) return '0';
+    if (!formatCents) return String(num);
+    const rounded = roundCents(num);
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2);
+  };
+  const displayValue = formatDisplay(safeValue);
+  const [localStr, setLocalStr] = useState(displayValue);
   const [isFocused, setIsFocused] = useState(false);
 
   useEffect(() => {
     if (!isFocused) {
-      setLocalStr(safeValue === 0 || safeValue ? String(safeValue) : '');
+      setLocalStr(safeValue === 0 || safeValue ? displayValue : '');
     }
-  }, [safeValue, isFocused]);
+  }, [safeValue, displayValue, isFocused]);
 
   const handleChange = (e) => {
     if (disabled) return;
@@ -194,11 +215,11 @@ function EditableNumberInput({
         min="0"
         step={step}
         disabled={disabled}
-        value={isFocused ? localStr : safeValue === 0 ? '0' : String(safeValue)}
+        value={isFocused ? localStr : displayValue}
         placeholder={placeholder}
         onFocus={() => {
           setIsFocused(true);
-          setLocalStr(safeValue === 0 ? '' : String(safeValue));
+          setLocalStr(safeValue === 0 ? '' : displayValue);
         }}
         onBlur={() => {
           setIsFocused(false);
@@ -1011,7 +1032,7 @@ export default function App() {
             ...c,
             yearlyAmount:
               lockedSum > nextBonusCap && lockedSum > 0
-                ? Math.round(
+                ? roundCents(
                     ((Number(c.yearlyAmount) || 0) * nextBonusCap) / lockedSum
                   )
                 : Number(c.yearlyAmount) || 0,
@@ -1020,7 +1041,7 @@ export default function App() {
         const pct = (Number(c.yearlyAmount) || 0) / prevBonusCap;
         return {
           ...c,
-          yearlyAmount: Math.round(nextBonusCap * pct),
+          yearlyAmount: roundCents(nextBonusCap * pct),
         };
       });
       const scaledSum = scaled.reduce(
@@ -1140,7 +1161,7 @@ export default function App() {
 
   // Salary Category Handlers (operate on the active period)
   const handleCategoryAmountChange = (id, newAmountInView) => {
-    const monthlyAmount = newAmountInView / viewMultiplier;
+    const monthlyAmount = roundCents(newAmountInView) / viewMultiplier;
     updateCurrentPeriod((categories) =>
       rebalanceCategories(
         categories,
@@ -1226,7 +1247,7 @@ export default function App() {
           const periodMonthlyNet =
             breakdown.byPeriodId[period.id]?.monthlyNetSalary ??
             breakdown.monthly.netSalaryTakeHome;
-          const periodMonthlyAmount = Math.round(
+          const periodMonthlyAmount = roundCents(
             (periodMonthlyNet * pct) / 100
           );
           const withNew = [
@@ -1448,7 +1469,7 @@ export default function App() {
       bonusCategories: rebalanceCategories(
         plan.bonusCategories || [],
         id,
-        newYearlyAmount,
+        roundCents(newYearlyAmount),
         yearlyNetBonus,
         'yearlyAmount'
       ),
@@ -1457,7 +1478,7 @@ export default function App() {
 
   const handleBonusPercentChange = (id, newPct) => {
     const clampedPct = Math.max(0, Math.min(100, Number(newPct) || 0));
-    const yearlyAmount = Math.round((yearlyNetBonus * clampedPct) / 100);
+    const yearlyAmount = roundCents((yearlyNetBonus * clampedPct) / 100);
     updateCurrentPlan((plan) => ({
       ...plan,
       bonusCategories: rebalanceCategories(
@@ -1508,7 +1529,7 @@ export default function App() {
         const plan = prev[planId];
         const breakdown = calculateYearPlanBreakdown(plan);
         const planNetBonus = breakdown.yearly.netBonus;
-        const planYearlyAmount = Math.round((planNetBonus * pct) / 100);
+        const planYearlyAmount = roundCents((planNetBonus * pct) / 100);
 
         const exists = (plan.bonusCategories || []).some(
           (c) => c.id === newId || c.name.toLowerCase() === name.toLowerCase()
@@ -1608,7 +1629,7 @@ export default function App() {
               ...period,
               categories: templateItems.map(({ pct, ...rest }) => ({
                 ...rest,
-                monthlyAmount: Math.round(targetPeriodNet * pct),
+                monthlyAmount: roundCents(targetPeriodNet * pct),
               })),
             };
           }),
@@ -1648,7 +1669,7 @@ export default function App() {
               : 0;
           return {
             ...c,
-            yearlyAmount: Math.round(targetNetBonus * pct),
+            yearlyAmount: roundCents(targetNetBonus * pct),
           };
         });
 
@@ -1716,7 +1737,7 @@ export default function App() {
           : 0;
       return {
         ...c,
-        monthlyAmount: Math.round(newMonthlyNet * pct),
+        monthlyAmount: roundCents(newMonthlyNet * pct),
       };
     });
 
@@ -1729,7 +1750,7 @@ export default function App() {
           : 0;
       return {
         ...c,
-        yearlyAmount: Math.round(newNetBonus * pct),
+        yearlyAmount: roundCents(newNetBonus * pct),
       };
     });
 
@@ -3899,7 +3920,7 @@ export default function App() {
             <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
               <div className="text-xs font-medium text-slate-500">Salary Take-Home</div>
               <div className="text-2xl font-bold text-slate-900 mt-1">
-                ${formatMoney(activeSalaryTakeHome)}
+                ${formatMoneyWithCents(activeSalaryTakeHome)}
               </div>
             </div>
 
@@ -3908,7 +3929,7 @@ export default function App() {
                 Spent ({activeSpentPercent.toFixed(0)}%)
               </div>
               <div className="text-2xl font-bold text-slate-900 mt-1">
-                ${formatMoney(activeSpent)}
+                ${formatMoneyWithCents(activeSpent)}
               </div>
             </div>
 
@@ -3918,7 +3939,7 @@ export default function App() {
                   Saved ({yearlySalarySavedPercent.toFixed(0)}%)
                 </div>
                 <div className="text-2xl font-bold text-violet-800 mt-1">
-                  ${formatMoney(yearlySalarySaved)}
+                  ${formatMoneyWithCents(yearlySalarySaved)}
                 </div>
               </div>
             )}
@@ -3943,7 +3964,7 @@ export default function App() {
                   activeLeftover >= 0 ? 'text-emerald-700' : 'text-red-700'
                 }`}
               >
-                ${formatMoney(activeLeftover)}
+                ${formatMoneyWithCents(activeLeftover)}
               </div>
             </div>
           </div>
@@ -3956,7 +3977,7 @@ export default function App() {
           {!isMonthly && hasMultiplePeriods ? (
             <div className="space-y-3">
               {aggregatedSalaryCategories.map((item) => {
-                const viewAmount = Math.round(item.yearlyAmount);
+                const viewAmount = roundCents(item.yearlyAmount);
                 const pct =
                   activeSalaryTakeHome > 0
                     ? Math.round(
@@ -4012,7 +4033,7 @@ export default function App() {
                             $
                           </span>
                           <div className="w-full bg-white border border-slate-200 rounded-xl py-2 pl-7 pr-3 font-semibold text-slate-900">
-                            {formatMoney(viewAmount)}
+                            {formatMoneyWithCents(viewAmount)}
                           </div>
                         </div>
 
@@ -4051,8 +4072,8 @@ export default function App() {
                           className="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-[11px] font-medium text-slate-600 hover:border-blue-400 hover:text-blue-700 transition cursor-pointer"
                         >
                           {bp.periodName} ({bp.range}): $
-                          {formatMoney(bp.monthlyAmount)}/mo × {bp.months} = $
-                          {formatMoney(bp.monthlyAmount * bp.months)}
+                          {formatMoneyWithCents(bp.monthlyAmount)}/mo × {bp.months} = $
+                          {formatMoneyWithCents(bp.monthlyAmount * bp.months)}
                         </button>
                       ))}
                     </div>
@@ -4064,7 +4085,7 @@ export default function App() {
             <div className="space-y-3">
               {activeCategories.map((cat) => {
                 const monthlyAmt = Number(cat.monthlyAmount) || 0;
-                const viewAmount = Math.round(monthlyAmt * viewMultiplier);
+                const viewAmount = roundCents(monthlyAmt * viewMultiplier);
                 const pct =
                   activeSalaryTakeHome > 0
                     ? Math.round(
@@ -4110,7 +4131,8 @@ export default function App() {
 
                       <EditableNumberInput
                         prefix="$"
-                        step={isMonthly ? '25' : '250'}
+                        step="0.01"
+                        formatCents
                         disabled={Boolean(cat.locked)}
                         value={viewAmount}
                         onChange={(val) =>
@@ -4236,7 +4258,7 @@ export default function App() {
                   Bonus Take-Home
                 </div>
                 <div className="text-2xl font-bold text-slate-900 mt-1">
-                  ${formatMoney(yearlyNetBonus)}
+                  ${formatMoneyWithCents(yearlyNetBonus)}
                 </div>
               </div>
 
@@ -4245,7 +4267,7 @@ export default function App() {
                   Allocated ({bonusSpentPercent.toFixed(0)}%)
                 </div>
                 <div className="text-2xl font-bold text-slate-900 mt-1">
-                  ${formatMoney(totalBonusSpent)}
+                  ${formatMoneyWithCents(totalBonusSpent)}
                 </div>
               </div>
 
@@ -4254,7 +4276,7 @@ export default function App() {
                   Saved ({yearlyBonusSavedPercent.toFixed(0)}%)
                 </div>
                 <div className="text-2xl font-bold text-violet-800 mt-1">
-                  ${formatMoney(yearlyBonusSaved)}
+                  ${formatMoneyWithCents(yearlyBonusSaved)}
                 </div>
               </div>
 
@@ -4278,7 +4300,7 @@ export default function App() {
                     bonusLeftover >= 0 ? 'text-emerald-700' : 'text-red-700'
                   }`}
                 >
-                  ${formatMoney(bonusLeftover)}
+                  ${formatMoneyWithCents(bonusLeftover)}
                 </div>
               </div>
             </div>
@@ -4287,7 +4309,7 @@ export default function App() {
 
             <div className="space-y-3">
               {bonusCategories.map((cat) => {
-                const yearlyAmt = Math.round(Number(cat.yearlyAmount) || 0);
+                const yearlyAmt = roundCents(Number(cat.yearlyAmount) || 0);
                 const pct =
                   yearlyNetBonus > 0
                     ? Math.round(((yearlyAmt / yearlyNetBonus) * 100) * 10) / 10
@@ -4331,7 +4353,8 @@ export default function App() {
 
                       <EditableNumberInput
                         prefix="$"
-                        step="100"
+                        step="0.01"
+                        formatCents
                         disabled={Boolean(cat.locked)}
                         value={yearlyAmt}
                         onChange={(val) => handleBonusAmountChange(cat.id, val)}
@@ -4643,8 +4666,8 @@ export default function App() {
                             <span>
                               Salary ({trackedMonths}{' '}
                               {trackedMonths === 1 ? 'mo' : 'mos'}): $
-                              {formatMoney(item.monthlyYearlyAmount)}/yr ($
-                              {formatMoney(
+                              {formatMoneyWithCents(item.monthlyYearlyAmount)}/yr ($
+                              {formatMoneyWithCents(
                                 trackedMonths > 0
                                   ? item.monthlyYearlyAmount / trackedMonths
                                   : 0
@@ -4654,7 +4677,7 @@ export default function App() {
                           )}
                           {item.bonusYearlyAmount > 0 && (
                             <span>
-                              Bonus: ${formatMoney(item.bonusYearlyAmount)}/yr
+                              Bonus: ${formatMoneyWithCents(item.bonusYearlyAmount)}/yr
                             </span>
                           )}
                           {item.stockYearlyAmount > 0 && (
@@ -4670,7 +4693,11 @@ export default function App() {
                     <div className="flex items-center gap-4 sm:justify-end">
                       <div className="text-right">
                         <div className="text-base font-bold text-slate-900">
-                          ${formatMoney(item.amount)}/yr
+                          $
+                          {item.stockYearlyAmount > 0
+                            ? formatMoney(item.amount)
+                            : formatMoneyWithCents(item.amount)}
+                          /yr
                         </div>
                         <div className="text-xs font-medium text-slate-500">
                           {pct.toFixed(1)}% of combined take-home

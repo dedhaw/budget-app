@@ -34,6 +34,10 @@ function formatNum(value) {
   return Math.round(Number(value) || 0);
 }
 
+function formatCategoryNum(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
 function formatPct(value) {
   const num = Number(value) || 0;
   return `${num.toFixed(1)}%`;
@@ -294,8 +298,8 @@ export function generateYearPlanCsv(plan) {
       lines.push(
         [
           escapeCsv(c.name || 'Unnamed'),
-          formatNum(monthlyAmt),
-          formatNum(monthlyAmt * months),
+          formatCategoryNum(monthlyAmt),
+          formatCategoryNum(monthlyAmt * months),
           formatPct(pct),
           escapeCsv(c.locked ? 'Yes' : 'No'),
         ].join(',')
@@ -304,8 +308,8 @@ export function generateYearPlanCsv(plan) {
     lines.push(
       [
         escapeCsv('Total Salary Budget Allocated'),
-        formatNum(periodMonthly),
-        formatNum(periodMonthly * months),
+        formatCategoryNum(periodMonthly),
+        formatCategoryNum(periodMonthly * months),
         formatPct(periodNetMo > 0 ? (periodMonthly / periodNetMo) * 100 : 0),
         escapeCsv('-'),
       ].join(',')
@@ -336,7 +340,7 @@ export function generateYearPlanCsv(plan) {
     lines.push(
       [
         escapeCsv(item.name || 'Unnamed'),
-        formatNum(item.yearlyAmount),
+        formatCategoryNum(item.yearlyAmount),
         formatPct(
           yearlyNetSalary > 0 ? (item.yearlyAmount / yearlyNetSalary) * 100 : 0
         ),
@@ -346,7 +350,7 @@ export function generateYearPlanCsv(plan) {
   lines.push(
     [
       escapeCsv('Total Salary Budget Allocated'),
-      formatNum(totalYearlySalarySpent),
+      formatCategoryNum(totalYearlySalarySpent),
       formatPct(
         yearlyNetSalary > 0 ? (totalYearlySalarySpent / yearlyNetSalary) * 100 : 0
       ),
@@ -378,7 +382,7 @@ export function generateYearPlanCsv(plan) {
     lines.push(
       [
         escapeCsv(c.name || 'Unnamed'),
-        formatNum(yearlyAmt),
+        formatCategoryNum(yearlyAmt),
         formatPct(pct),
         escapeCsv(c.locked ? 'Yes' : 'No'),
       ].join(',')
@@ -387,7 +391,7 @@ export function generateYearPlanCsv(plan) {
   lines.push(
     [
       escapeCsv('Total Bonus Budget Allocated'),
-      formatNum(totalBonusSpent),
+      formatCategoryNum(totalBonusSpent),
       formatPct(
         yearlyNetBonus > 0 ? (totalBonusSpent / yearlyNetBonus) * 100 : 0
       ),
@@ -604,8 +608,8 @@ export function generateAllYearsCsv(plans) {
               `Salary: ${period.name || 'Unnamed'} (${formatPeriodRange(period)})`
             ),
             escapeCsv(c.name || 'Unnamed'),
-            formatNum(monthlyAmt),
-            formatNum(monthlyAmt * months),
+            formatCategoryNum(monthlyAmt),
+            formatCategoryNum(monthlyAmt * months),
             formatPct(pct),
             escapeCsv(c.locked ? 'Yes' : 'No'),
           ].join(',')
@@ -622,7 +626,7 @@ export function generateAllYearsCsv(plans) {
           escapeCsv('Bonus Allocation'),
           escapeCsv(c.name || 'Unnamed'),
           escapeCsv('-'),
-          formatNum(yearlyAmt),
+          formatCategoryNum(yearlyAmt),
           formatPct(pct),
           escapeCsv(c.locked ? 'Yes' : 'No'),
         ].join(',')
