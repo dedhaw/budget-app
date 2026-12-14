@@ -67,6 +67,23 @@ import {
   totalBalance,
   generateAccountId,
 } from './utils/accounts.js';
+import {
+  SPEND_ENTRIES_STORAGE_KEY,
+  normalizeSpendEntries,
+} from './utils/spendTracker.js';
+import SpendTrackerPage from './components/SpendTrackerPage.jsx';
+
+const VALID_MAIN_VIEWS = ['planner', 'multi-year', 'accounts', 'spend-tracker'];
+
+function getInitialMainView() {
+  if (typeof window === 'undefined') return 'planner';
+  const hashView = window.location.hash.replace(/^#\/?/, '').trim();
+  if (VALID_MAIN_VIEWS.includes(hashView)) return hashView;
+  const params = new URLSearchParams(window.location.search);
+  const queryView = (params.get('view') || '').trim();
+  if (VALID_MAIN_VIEWS.includes(queryView)) return queryView;
+  return 'planner';
+}
 
 const STORAGE_KEY = 'wa_budget_yearly_plans_v1';
 const ACCOUNTS_STORAGE_KEY = 'wa_budget_accounts_v1';
@@ -398,7 +415,7 @@ function migratePlans(parsed) {
   if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
     const migrated = {};
     for (const key of Object.keys(parsed)) {
-      if (key === 'accounts') continue;
+      if (key === 'accounts' || key === 'spendEntries') continue;
       const rawPlan = parsed[key];
       const isLegacyPlan = rawPlan && Array.isArray(rawPlan.categories);
       const isPeriodPlan = rawPlan && Array.isArray(rawPlan.periods);
@@ -492,12 +509,26 @@ export default function App() {
     return [];
   });
 
+  const [spendEntries, setSpendEntriesRaw] = useState(() => {
+    try {
+      const raw = localStorage.getItem(SPEND_ENTRIES_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const normalized = normalizeSpendEntries(parsed);
+        if (normalized.length > 0) return normalized;
+      }
+    } catch (e) {
+      console.error(e);
+    }
+    return [];
+  });
+
   const [history, setHistory] = useState({ past: [], future: [] });
   const lastHistoryPushTimeRef = useRef(0);
-  const stateRef = useRef({ plans, accounts });
+  const stateRef = useRef({ plans, accounts, spendEntries });
   useEffect(() => {
-    stateRef.current = { plans, accounts };
-  }, [plans, accounts]);
+    stateRef.current = { plans, accounts, spendEntries };
+  }, [plans, accounts, spendEntries]);
 
   const setState = useCallback((updater, options = {}) => {
     const { recordHistory = true } = options;
@@ -523,6 +554,7 @@ export default function App() {
     stateRef.current = next;
     setPlansRaw(next.plans);
     setAccountsRaw(next.accounts);
+    setSpendEntriesRaw(next.spendEntries);
   }, []);
 
   const setPlans = useCallback(
@@ -545,6 +577,17 @@ export default function App() {
     [setState]
   );
 
+  const setSpendEntries = useCallback(
+    (updater, options = {}) => {
+      setState((prev) => ({
+        ...prev,
+        spendEntries:
+          typeof updater === 'function' ? updater(prev.spendEntries) : updater,
+      }), options);
+    },
+    [setState]
+  );
+
   const handleUndo = useCallback(() => {
     lastHistoryPushTimeRef.current = 0;
     setHistory((h) => {
@@ -555,6 +598,7 @@ export default function App() {
       stateRef.current = previous;
       setPlansRaw(previous.plans);
       setAccountsRaw(previous.accounts);
+      setSpendEntriesRaw(previous.spendEntries);
       return {
         past: newPast,
         future: [current, ...h.future.slice(0, 99)],
@@ -572,6 +616,7 @@ export default function App() {
       stateRef.current = next;
       setPlansRaw(next.plans);
       setAccountsRaw(next.accounts);
+      setSpendEntriesRaw(next.spendEntries);
       return {
         past: [...h.past.slice(-99), current],
         future: newFuture,
@@ -624,7 +669,18 @@ export default function App() {
   const [syncFeedback, setSyncFeedback] = useState(null); // 'salary' | 'bonus' | null
   const [activePeriodId, setActivePeriodId] = useState(null);
   const [splitAtMonth, setSplitAtMonth] = useState(null);
-  const [activeMainView, setActiveMainView] = useState('planner'); // 'planner' | 'multi-year' | 'accounts'
+  const [activeMainView, setActiveMainView] = useState(getInitialMainView); // 'planner' | 'multi-year' | 'accounts' | 'spend-tracker'
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const hashView = window.location.hash.replace(/^#\/?/, '').trim();
+      if (VALID_MAIN_VIEWS.includes(hashView)) {
+        setActiveMainView(hashView);
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
   const [activeTab, setActiveTab] = useState('monthly'); // 'monthly' | 'yearly'
   const [rangeStartPlanId, setRangeStartPlanId] = useState('');
   const [rangeEndPlanId, setRangeEndPlanId] = useState('');
@@ -681,7 +737,7 @@ export default function App() {
           await fetch('/api/budget', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...plans, accounts }),
+            body: JSON.stringify({ ...plans, accounts, spendEntries }),
           });
           if (isMounted) {
             hasInitializedDiskRef.current = true;
@@ -690,6 +746,7 @@ export default function App() {
         } else if (data && typeof data === 'object') {
           const migrated = migratePlans(data);
           const diskAccounts = normalizeAccounts(data.accounts);
+          const diskSpendEntries = normalizeSpendEntries(data.spendEntries);
           if (migrated && Object.keys(migrated).length > 0) {
             if (isMounted) {
               setState(
@@ -697,6 +754,10 @@ export default function App() {
                   ...prev,
                   plans: migrated,
                   accounts: diskAccounts.length > 0 ? diskAccounts : prev.accounts,
+                  spendEntries:
+                    diskSpendEntries.length > 0
+                      ? diskSpendEntries
+                      : prev.spendEntries,
                 }),
                 { recordHistory: false }
               );
@@ -706,9 +767,17 @@ export default function App() {
             }
           } else {
             if (isMounted) {
-              if (diskAccounts.length > 0) {
+              if (diskAccounts.length > 0 || diskSpendEntries.length > 0) {
                 setState(
-                  (prev) => ({ ...prev, accounts: diskAccounts }),
+                  (prev) => ({
+                    ...prev,
+                    accounts:
+                      diskAccounts.length > 0 ? diskAccounts : prev.accounts,
+                    spendEntries:
+                      diskSpendEntries.length > 0
+                        ? diskSpendEntries
+                        : prev.spendEntries,
+                  }),
                   { recordHistory: false }
                 );
               }
@@ -736,6 +805,10 @@ export default function App() {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(plans));
       localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(accounts));
+      localStorage.setItem(
+        SPEND_ENTRIES_STORAGE_KEY,
+        JSON.stringify(spendEntries)
+      );
     } catch (e) {
       console.error(e);
     }
@@ -748,7 +821,7 @@ export default function App() {
         const res = await fetch('/api/budget', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...plans, accounts }),
+          body: JSON.stringify({ ...plans, accounts, spendEntries }),
         });
         if (res.ok) {
           setStorageStatus('synced');
@@ -762,7 +835,7 @@ export default function App() {
     }, 300);
 
     return () => clearTimeout(timer);
-  }, [plans, accounts]);
+  }, [plans, accounts, spendEntries]);
 
   const currentPlan = plans[activePlanId] || sortedPlans[0];
   const currentPeriods = useMemo(
@@ -823,7 +896,8 @@ export default function App() {
   const isMonthly = activeTab === 'monthly';
   const isMultiYear = activeMainView === 'multi-year';
   const isAccounts = activeMainView === 'accounts';
-  const isPlanner = !isMultiYear && !isAccounts;
+  const isSpendTracker = activeMainView === 'spend-tracker';
+  const isPlanner = !isMultiYear && !isAccounts && !isSpendTracker;
   // In the Yearly View, a single-period year is edited as period totals
   // (monthly x months in the period). Multi-period years are read-only there.
   const yearlyViewMultiplier = activePeriodMonths;
@@ -2114,7 +2188,13 @@ export default function App() {
         <div className="bg-white rounded-2xl p-5 shadow-xs border border-slate-200/80 flex flex-wrap items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-3">
             <h1 className="text-xl font-bold text-slate-900">
-              {isAccounts ? 'Accounts' : isMultiYear ? 'Multi-Year Savings' : 'Budget Planner'}
+              {isSpendTracker
+                ? 'Spend Tracker'
+                : isAccounts
+                ? 'Accounts'
+                : isMultiYear
+                ? 'Multi-Year Savings'
+                : 'Budget Planner'}
             </h1>
             {storageStatus === 'synced' && (
               <span
@@ -3251,6 +3331,23 @@ export default function App() {
             </button>
           </div>
         </div>
+        )}
+
+        {/* Spend Tracker View */}
+        {isSpendTracker && (
+          <SpendTrackerPage
+            plans={plans}
+            sortedPlans={sortedPlans}
+            activePlanId={activePlanId}
+            onSelectPlan={setActivePlanId}
+            spendEntries={spendEntries}
+            onAddSpendEntry={(entry) =>
+              setSpendEntries((prev) => [entry, ...prev])
+            }
+            onDeleteSpendEntry={(id) =>
+              setSpendEntries((prev) => prev.filter((e) => e.id !== id))
+            }
+          />
         )}
 
         {/* Accounts View */}
