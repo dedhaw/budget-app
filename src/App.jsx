@@ -72,6 +72,7 @@ import {
   normalizeSpendEntries,
 } from './utils/spendTracker.js';
 import SpendTrackerPage from './components/SpendTrackerPage.jsx';
+import TopNavBar from './components/TopNavBar.jsx';
 
 const VALID_MAIN_VIEWS = ['planner', 'multi-year', 'accounts', 'spend-tracker'];
 
@@ -670,6 +671,17 @@ export default function App() {
   const [activePeriodId, setActivePeriodId] = useState(null);
   const [splitAtMonth, setSplitAtMonth] = useState(null);
   const [activeMainView, setActiveMainView] = useState(getInitialMainView); // 'planner' | 'multi-year' | 'accounts' | 'spend-tracker'
+
+  const handleSelectMainView = useCallback((view) => {
+    if (!VALID_MAIN_VIEWS.includes(view)) return;
+    setActiveMainView(view);
+    if (typeof window !== 'undefined') {
+      const targetHash = `#${view}`;
+      if (window.location.hash !== targetHash) {
+        window.history.replaceState(null, '', targetHash);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -2181,9 +2193,21 @@ export default function App() {
     };
   }, [sortedPlans, rangeStartPlanId, rangeEndPlanId]);
 
+  const yearRangeLabel =
+    sortedPlans.length > 0
+      ? `${sortedPlans[0]?.year || '----'}–${
+          sortedPlans[sortedPlans.length - 1]?.year || '----'
+        }`
+      : '';
+
   return (
-    <div className="min-h-screen bg-slate-100 py-8 px-4">
-      <div className="max-w-4xl mx-auto space-y-6">
+    <div className="min-h-screen bg-slate-100">
+      <TopNavBar
+        activeMainView={activeMainView}
+        onSelectView={handleSelectMainView}
+        yearRangeLabel={yearRangeLabel}
+      />
+      <div className="max-w-4xl mx-auto py-6 px-4 space-y-6">
         {/* Header Bar */}
         <div className="bg-white rounded-2xl p-5 shadow-xs border border-slate-200/80 flex flex-wrap items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-3">
@@ -2232,45 +2256,6 @@ export default function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Top-Level Main View Switcher */}
-            <div className="inline-flex items-center rounded-xl bg-slate-100 p-1 text-xs font-bold">
-              <button
-                type="button"
-                onClick={() => setActiveMainView('planner')}
-                className={`px-3 py-1.5 rounded-lg transition cursor-pointer ${
-                  isPlanner
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Budget Planner
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveMainView('multi-year')}
-                className={`px-3 py-1.5 rounded-lg transition cursor-pointer ${
-                  isMultiYear
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Multi-Year Savings ({sortedPlans[0]?.year || '----'}–
-                {sortedPlans[sortedPlans.length - 1]?.year || '----'})
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveMainView('accounts')}
-                className={`px-3 py-1.5 rounded-lg transition cursor-pointer inline-flex items-center gap-1.5 ${
-                  isAccounts
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Wallet className="w-3.5 h-3.5" />
-                Accounts
-              </button>
-            </div>
-
             {/* Undo / Redo Buttons */}
             <div className="inline-flex items-center rounded-xl bg-slate-100 p-0.5">
               <button
